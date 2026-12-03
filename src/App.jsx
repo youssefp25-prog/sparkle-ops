@@ -658,9 +658,37 @@ export default function CleaningApp() {
   };
 
   // ===== DERIVED STATE =====
+  // Build a quick lookup from clientId/clientName -> client record so bookings
+  // can inherit the client's up-to-date GPS pin even if the booking was created
+  // before the pin was added to the client. Match by clientId first (stable),
+  // then fall back to name (case-insensitive).
+  const clientById = React.useMemo(() => {
+    const byId = {};
+    const byName = {};
+    (clients || []).forEach(c => {
+      if (c.id) byId[c.id] = c;
+      if (c.name) byName[c.name.trim().toLowerCase()] = c;
+    });
+    return { byId, byName };
+  }, [clients]);
+
   const bookingsWithCalc = bookings.filter(b => b.clientName || b.location).map(b => {
     const hours = parseHours(b.timing);
-    return { ...b, hours, total: hours * parseFloat(b.pricePerHour || 0) };
+    // ===== PIN INHERITANCE =====
+    // If the booking doesn't have its own lat/lng, pull it from the matching
+    // client record. This means: pin a client once in the Clients tab, and all
+    // existing + future bookings for that client use that pin automatically.
+    let lat = b.lat;
+    let lng = b.lng;
+    if (lat == null || lng == null) {
+      const matched = (b.clientId && clientById.byId[b.clientId])
+        || (b.clientName && clientById.byName[b.clientName.trim().toLowerCase()]);
+      if (matched && matched.lat != null && matched.lng != null) {
+        lat = matched.lat;
+        lng = matched.lng;
+      }
+    }
+    return { ...b, lat, lng, hours, total: hours * parseFloat(b.pricePerHour || 0) };
   });
 
   // allCleaners = base hardcoded list + any custom cleaners added via the Cleaners tab
@@ -1704,6 +1732,7 @@ Thank you for choosing us!
             <thead>
               <tr style={{ background: colors.soft }}>
                 <Th>Cleaner</Th><Th>Time</Th><Th>Client</Th><Th>Location / Phone</Th>
+                <Th>📍 Pin</Th>
                 <Th>Pickup</Th><Th>Mat.</Th><Th>Rate</Th><Th>Hrs</Th><Th>Total</Th><Th>Pay</Th><Th>Status</Th><Th></Th>
               </tr>
             </thead>
@@ -1726,48 +1755,90 @@ Thank you for choosing us!
                       </div>
                     </Td>
                     <Td>
-                      <div style={{ display: 'flex', gap: '3px', marginBottom: '3px' }}>
-                        <input
-                          className="input"
-                          placeholder="Apt 101 Bldg (your own text — pin won't overwrite)"
-                          value={b.location}
-                          onChange={e => updateBooking(b.id, 'location', e.target.value)}
-                          style={{ minWidth: '160px' }}
-                        />
-                        <button
-                          className="btn btn-sm"
-                          title="Paste the GPS pin link the client shared on WhatsApp — only adds GPS coordinates, your typed address stays"
-                          onClick={async () => {
-                            try {
-                              const text = await navigator.clipboard.readText();
-                              if (!text) {
-                                alert('Clipboard is empty.\n\nFirst copy the client\'s location pin:\n1. Open the WhatsApp location message\n2. Tap "View in Google Maps"\n3. Tap Share → Copy link\n\nThen tap this button again.');
-                                return;
-                              }
-                              const parsed = parseLocationInput(text);
-                              if (parsed.lat && parsed.lng) {
-                                // Only add GPS coords — never touch the address the user typed
-                                updateBooking(b.id, 'lat', parsed.lat);
-                                updateBooking(b.id, 'lng', parsed.lng);
-                                alert(`✓ Pin saved at ${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}\n\nAddress field was NOT changed.`);
-                              } else if (parsed.isShortLink) {
-                                alert('⚠️ Short Google Maps link — exact GPS coords couldn\'t be extracted.\n\nTIP: Open the link in Google Maps → long-press the pin → copy the coordinates → paste again.');
-                              } else {
-                                alert('No GPS coordinates found in the clipboard.\n\nMake sure you copied a Google Maps URL that contains coordinates.');
-                              }
-                            } catch (err) {
-                              alert('Could not read clipboard.');
-                            }
-                          }}
-                          style={{ padding: '6px 8px', background: '#25D366', borderColor: '#25D366', color: 'white' }}
-                        >
-                          📱
-                        </button>
-                        <button className="btn btn-sm" title={b.lat ? `Pinned at ${b.lat.toFixed(4)}, ${b.lng.toFixed(4)}` : 'Pin location on map'} onClick={() => setBookingPinFor(b.id)} style={{ padding: '6px 8px', background: b.lat ? colors.accentLight : 'white', borderColor: b.lat ? colors.accent : colors.border }}>
-                          <MapPin size={14} style={{ color: b.lat ? colors.accent : colors.ink + '99' }} />
-                        </button>
-                      </div>
+                      {/* ===== LOCATION + PHONE =====
+                          Just your text — apartment, building, street. Pin lives in the
+                          dedicated 📍 Pin column so your typed address never gets overwritten. */}
+                      <input
+                        className="input"
+                        placeholder="Apt 101 Bldg (your own text — pin won't overwrite)"
+                        value={b.location}
+                        onChange={e => updateBooking(b.id, 'location', e.target.value)}
+                        style={{ minWidth: '160px', marginBottom: '3px' }}
+                      />
                       <input className="input" placeholder="Phone" value={b.phone || ''} onChange={e => updateBooking(b.id, 'phone', e.target.value)} style={{ fontSize: '11px', padding: '4px 8px', minWidth: '180px' }} />
+                    </Td>
+                    <Td>
+                      {/* ===== DEDICATED PIN COLUMN =====
+                          Totally separate from the address. Pastes a Google Maps link /
+                          coords from the client — only lat/lng is saved. */}
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'stretch', minWidth: '110px' }}>
+                        {b.lat != null && b.lng != null ? (
+                          <div style={{
+                            fontSize: '10.5px',
+                            fontWeight: 700,
+                            color: '#059669',
+                            padding: '3px 6px',
+                            background: '#D1FAE5',
+                            borderRadius: '4px',
+                            textAlign: 'center',
+                            fontFamily: 'JetBrains Mono, monospace',
+                            lineHeight: 1.3
+                          }}>
+                            📍 Pinned<br/>
+                            <span style={{ fontSize: '9.5px' }}>{b.lat.toFixed(4)}, {b.lng.toFixed(4)}</span>
+                          </div>
+                        ) : (
+                          <div style={{
+                            fontSize: '11px',
+                            fontWeight: 700,
+                            color: '#DC2626',
+                            padding: '4px 6px',
+                            background: '#FEE2E2',
+                            borderRadius: '4px',
+                            textAlign: 'center'
+                          }}>
+                            ⚠️ No pin
+                          </div>
+                        )}
+                        <div style={{ display: 'flex', gap: '3px' }}>
+                          <button
+                            className="btn btn-sm"
+                            title="Paste the location pin link the client sent on WhatsApp — address stays untouched"
+                            onClick={async () => {
+                              try {
+                                const text = await navigator.clipboard.readText();
+                                if (!text) {
+                                  alert('Clipboard is empty.\n\nFirst copy the location pin:\n1. Open the WhatsApp location the client shared\n2. Tap "View in Google Maps"\n3. Tap Share → Copy link\n\nThen tap this button.');
+                                  return;
+                                }
+                                const parsed = parseLocationInput(text);
+                                if (parsed.lat && parsed.lng) {
+                                  updateBooking(b.id, 'lat', parsed.lat);
+                                  updateBooking(b.id, 'lng', parsed.lng);
+                                  alert(`✓ Pin saved at ${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}\n\nAddress column was NOT changed.`);
+                                } else if (parsed.isShortLink) {
+                                  alert('⚠️ Short Google Maps link — exact GPS coords couldn\'t be extracted.\n\nTIP: Open the link in Google Maps → long-press the pin → copy the coordinates → paste again.');
+                                } else {
+                                  alert('No GPS coordinates found in the clipboard.');
+                                }
+                              } catch (err) {
+                                alert('Could not read clipboard.');
+                              }
+                            }}
+                            style={{ flex: 1, padding: '4px 6px', fontSize: '10px', background: '#25D366', borderColor: '#25D366', color: 'white' }}
+                          >
+                            📱 Paste
+                          </button>
+                          <button
+                            className="btn btn-sm"
+                            title="Pick location on map"
+                            onClick={() => setBookingPinFor(b.id)}
+                            style={{ flex: 1, padding: '4px 6px', fontSize: '10px', background: b.lat ? colors.accentLight : 'white', borderColor: b.lat ? colors.accent : colors.border }}
+                          >
+                            🗺️ Map
+                          </button>
+                        </div>
+                      </div>
                     </Td>
                     <Td>
                       <select className="select" value={b.pickupType || 'OFFICE'} onChange={e => updateBooking(b.id, 'pickupType', e.target.value)} style={{ width: '85px', fontSize: '11px' }}>
