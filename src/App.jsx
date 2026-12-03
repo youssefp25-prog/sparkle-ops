@@ -1740,6 +1740,16 @@ Thank you for choosing us!
               {bookings.map(b => {
                 const hours = parseHours(b.timing);
                 const total = hours * parseFloat(b.pricePerHour || 0);
+                // ===== EFFECTIVE PIN LOOKUP =====
+                // If the booking has its own pin, use it. Otherwise, look up the matching
+                // client by clientId or name and use the client's pin. This way, pinning a
+                // client in the Clients tab makes ALL her bookings show as pinned here too.
+                const matchedClient = (b.clientId && clients.find(c => c.id === b.clientId))
+                  || (b.clientName && b.clientName.trim() && clients.find(c => (c.name || '').trim().toLowerCase() === b.clientName.trim().toLowerCase()));
+                const ownPin = b.lat != null && b.lng != null;
+                const effectiveLat = ownPin ? b.lat : (matchedClient?.lat ?? null);
+                const effectiveLng = ownPin ? b.lng : (matchedClient?.lng ?? null);
+                const inheritedFromClient = !ownPin && effectiveLat != null;
                 return (
                   <tr key={b.id} style={{ borderTop: `1px solid ${colors.border}` }}>
                     <Td><select className="select" value={b.cleaner} onChange={e => updateBooking(b.id, 'cleaner', e.target.value)}>
@@ -1769,10 +1779,10 @@ Thank you for choosing us!
                     </Td>
                     <Td>
                       {/* ===== DEDICATED PIN COLUMN =====
-                          Totally separate from the address. Pastes a Google Maps link /
-                          coords from the client — only lat/lng is saved. */}
+                          Totally separate from the address. Shows the effective pin — either
+                          the booking's own pin OR the matching client's pin (inherited). */}
                       <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', alignItems: 'stretch', minWidth: '110px' }}>
-                        {b.lat != null && b.lng != null ? (
+                        {effectiveLat != null && effectiveLng != null ? (
                           <div style={{
                             fontSize: '10.5px',
                             fontWeight: 700,
@@ -1784,8 +1794,8 @@ Thank you for choosing us!
                             fontFamily: 'JetBrains Mono, monospace',
                             lineHeight: 1.3
                           }}>
-                            📍 Pinned<br/>
-                            <span style={{ fontSize: '9.5px' }}>{b.lat.toFixed(4)}, {b.lng.toFixed(4)}</span>
+                            📍 Pinned{inheritedFromClient && <span style={{ fontSize: '9px', fontFamily: 'inherit' }}> (from client)</span>}<br/>
+                            <span style={{ fontSize: '9.5px' }}>{effectiveLat.toFixed(4)}, {effectiveLng.toFixed(4)}</span>
                           </div>
                         ) : (
                           <div style={{
