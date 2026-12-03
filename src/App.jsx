@@ -3766,6 +3766,14 @@ function DriverView({ bookingsWithCalc, date, formatDate, colors, cleanerHomes, 
     window.open(`https://www.google.com/maps/search/?api=1&query=${q}`, '_blank');
   };
 
+  // Open Waze for turn-by-turn navigation to the pin (preferred by many Abu Dhabi drivers)
+  const openInWaze = (location, lat, lng) => {
+    const url = (lat && lng)
+      ? `https://www.waze.com/ul?ll=${lat}%2C${lng}&navigate=yes`
+      : `https://www.waze.com/ul?q=${encodeURIComponent((location || '') + ', Abu Dhabi, UAE')}&navigate=yes`;
+    window.open(url, '_blank');
+  };
+
   // Geocode addresses without coordinates using OpenStreetMap Nominatim (free, no API key)
   const geocodeAddress = async (address) => {
     try {
@@ -4073,9 +4081,14 @@ function DriverView({ bookingsWithCalc, date, formatDate, colors, cleanerHomes, 
                           <Phone size={11} /> <a href={`tel:${event.phone}`} style={{ color: colors.ink + '99', textDecoration: 'none' }}>{event.phone}</a>
                         </div>
                       )}
-                      <button className="btn btn-sm" style={{ marginTop: '4px', padding: '4px 8px', fontSize: '11px' }} onClick={() => openInGoogleMaps(navAddress, navLat, navLng)}>
-                        <Navigation size={11} /> Open in Maps
-                      </button>
+                      <div style={{ display: 'flex', gap: '4px', marginTop: '4px', flexWrap: 'wrap' }}>
+                        <button className="btn btn-sm" style={{ padding: '4px 8px', fontSize: '11px' }} onClick={() => openInGoogleMaps(navAddress, navLat, navLng)}>
+                          <Navigation size={11} /> Google Maps
+                        </button>
+                        <button className="btn btn-sm" style={{ padding: '4px 8px', fontSize: '11px', background: '#33CCFF', color: 'white', borderColor: '#33CCFF', fontWeight: 700 }} onClick={() => openInWaze(navAddress, navLat, navLng)}>
+                          🚗 Waze
+                        </button>
+                      </div>
                     </div>
                   </div>
                 );
