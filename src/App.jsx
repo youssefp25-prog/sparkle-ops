@@ -71,628 +71,35 @@ const emptyClient = () => ({
 const emptyContract = () => ({
   id: 'k_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
   clientId: null, clientName: '',
-  // Multi-cleaner support
+  // Multi-cleaner support: `cleaners` is an array (new). The old `cleaner` field (single
+  // name) is kept for backward compat with existing records in Supabase & localStorage.
+  // On read we migrate single → array via normalizeContract(). On write both are kept
+  // in sync so screens that still read .cleaner continue working.
   cleaner: 'Leah',
   cleaners: ['Leah'],
   daysOfWeek: [], timing: '',
   pricePerHour: 25, withMaterials: false, paymentType: 'ONLINE', active: true,
-  // NEW: frequency can be 'weekly' or 'biweekly'. Existing contracts migrate to 'weekly'.
-  // Biweekly uses startDate as anchor to compute which weeks are "ON".
-  frequency: 'weekly',
   startDate: new Date().toISOString().split('T')[0]
 });
 
-// Normalize older contracts on read: add cleaners[] array + default frequency='weekly'
+// Normalize any contract record so `cleaners` is always an array.
+// Older contracts only have `cleaner` (string); we auto-upgrade on read.
 const normalizeContract = (c) => {
   if (!c) return c;
+  if (Array.isArray(c.cleaners) && c.cleaners.length > 0) {
+    return { ...c, cleaner: c.cleaner || c.cleaners[0] };
+  }
   const name = c.cleaner || 'Leah';
-  const cleaners = Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [name];
-  const frequency = c.frequency === 'biweekly' ? 'biweekly' : 'weekly';
-  const startDate = c.startDate || new Date().toISOString().split('T')[0];
-  return { ...c, cleaner: cleaners[0], cleaners, frequency, startDate };
+  return { ...c, cleaner: name, cleaners: [name] };
 };
-
-// ============================================================================
-// ===== INTERVAL OVERLAP + CONFLICT DETECTION HELPERS =======================
-// ============================================================================
-
-// Parse a timing string like "8-10", "8:30-10:30", "14:00-16:00" into minutes-from-midnight.
-// Returns { start, end } where both are minutes (0..1440) or null if parsing fails.
-// Handles PM wraparound: "11-1" means 11:00 → 13:00.
-const parseTimingToMinutes = (timing) => {
-  if (!timing) return null;
-  const cleaned = String(timing).replace(/\s/g, '').toLowerCase();
-  const match = cleaned.match(/(\d+)(?::(\d+))?-(\d+)(?::(\d+))?/);
-  if (!match) return null;
-  let startH = parseInt(match[1]);
-  const startM = parseInt(match[2] || 0);
-  let endH = parseInt(match[3]);
-  const endM = parseInt(match[4] || 0);
-  if (endH < startH) endH += 12; // wrap: "11-1" → 11-13
-  const start = startH * 60 + startM;
-  const end = endH * 60 + endM;
-  if (end <= start) return null;
-  return { start, end };
-};
-
-// Format minutes-from-midnight back to "HH:MM" for display
-const formatMinutes = (m) => {
-  const h = Math.floor(m / 60);
-  const mm = m % 60;
-  return `${h}:${String(mm).padStart(2, '0')}`;
-};
-
-// ===== CLIENT COLOR HELPER =====
-// Maps each unique client name to a stable pastel background color so the Deployment
-// grid is instantly scannable: same client = same color across cleaners, different
-// clients = different colors in the same cleaner's column.
-// Uses djb2 hash → HSL hue for determinism without a color palette size limit.
-const clientColor = (clientName) => {
-  if (!clientName || !clientName.trim()) return { bg: '#F9FAFB', border: '#D1D5DB' };
-  const key = clientName.trim().toLowerCase();
-  let hash = 5381;
-  for (let i = 0; i < key.length; i++) {
-    hash = ((hash << 5) + hash) + key.charCodeAt(i);
-    hash = hash & 0xffffffff;
-  }
-  const hue = Math.abs(hash) % 360;
-  // Soft pastel tile style — like Google Calendar / Linear. Same client across cleaners
-  // = same color. Border is a slightly darker shade of the same hue for a card edge.
-  return {
-    bg: `hsl(${hue}, 72%, 88%)`,
-    border: `hsl(${hue}, 55%, 70%)`,
-    accent: `hsl(${hue}, 60%, 28%)`,
-  };
-};
-
-// Check if two time intervals overlap. CRITICAL: back-to-back (8-10 and 10-12) is NOT a conflict.
-// Logic: a conflict exists iff aStart < bEnd AND aEnd > bStart.
-const intervalsOverlap = (a, b) => {
-  if (!a || !b) return false;
-  return a.start < b.end && a.end > b.start;
-};
-
-// Decide if a biweekly contract fires on a given date.
-// Rule: the contract fires on week N if N is EVEN counting from startDate's week (0=first week).
-// So startDate = Mon 12 Oct → fires 12, 26, Nov 9, Nov 23...
-const biweeklyFiresOnDate = (contract, dateStr) => {
-  if (!contract || contract.frequency !== 'biweekly') return true; // non-biweekly: always
-  if (!contract.startDate) return true;
-  const start = new Date(contract.startDate + 'T12:00:00');
-  const target = new Date(dateStr + 'T12:00:00');
-  if (target < start) return false; // before contract started
-  // Normalize both to the Monday of their week (ISO: Monday = 1)
-  const toWeekStart = (d) => {
-    const nd = new Date(d);
-    const day = nd.getDay(); // 0=Sun, 1=Mon, ...
-    const diff = (day + 6) % 7; // days since Monday
-    nd.setDate(nd.getDate() - diff);
-    nd.setHours(0, 0, 0, 0);
-    return nd;
-  };
-  const sw = toWeekStart(start);
-  const tw = toWeekStart(target);
-  const weeksApart = Math.round((tw - sw) / (7 * 86400000));
-  return weeksApart % 2 === 0;
-};
-
-// Check if a contract would run on a given date.
-// Combines weekday match + biweekly anchor + active status.
-const contractRunsOnDate = (contract, dateStr) => {
-  if (!contract.active) return false;
-  const d = new Date(dateStr + 'T12:00:00');
-  const weekday = d.getDay();
-  if (!(contract.daysOfWeek || []).includes(weekday)) return false;
-  // Check start date
-  if (contract.startDate && dateStr < contract.startDate) return false;
-  // Biweekly check
-  if (contract.frequency === 'biweekly' && !biweeklyFiresOnDate(contract, dateStr)) return false;
-  return true;
-};
-
-// Unique booking key for duplicate prevention.
-// Based on: client identifier + date + timing + cleaner
-const bookingDedupeKey = (b, dateStr) => {
-  const clientKey = b.clientId || b.clientName || '';
-  const timingKey = (b.timing || '').replace(/\s/g, '');
-  const cleanerKey = b.cleaner || '';
-  return `${clientKey}::${dateStr}::${timingKey}::${cleanerKey}`;
-};
-
-// Find all bookings for a specific cleaner on a specific date (across saved days + today).
-// Used by conflict detection. Returns array of { timing, clientName, location, interval }.
-const findCleanerBookingsOnDate = (cleaner, dateStr, savedDays, bookings, currentDate) => {
-  const out = [];
-  const addBooking = (b) => {
-    if (!b || b.cleaner !== cleaner) return;
-    const interval = parseTimingToMinutes(b.timing);
-    if (!interval) return;
-    out.push({
-      timing: b.timing, clientName: b.clientName || '', location: b.location || '',
-      interval, bookingId: b.id,
-    });
-  };
-  // From savedDays
-  if (savedDays && savedDays[dateStr]) {
-    (savedDays[dateStr].bookings || []).forEach(addBooking);
-  }
-  // Also check current bookings if viewing dateStr (not yet saved)
-  if (currentDate === dateStr && Array.isArray(bookings)) {
-    bookings.forEach(addBooking);
-  }
-  return out;
-};
-
-// Check availability of a cleaner at a given date + timing.
-// Returns { available: bool, conflict: {timing, clientName, location, interval} | null }
-const checkCleanerAvailability = (cleaner, dateStr, requestedTiming, savedDays, bookings, currentDate, ignoreBookingId = null) => {
-  const requested = parseTimingToMinutes(requestedTiming);
-  if (!requested) return { available: true, conflict: null };
-  const existing = findCleanerBookingsOnDate(cleaner, dateStr, savedDays, bookings, currentDate);
-  for (const b of existing) {
-    if (ignoreBookingId && b.bookingId === ignoreBookingId) continue;
-    if (intervalsOverlap(b.interval, requested)) {
-      return { available: false, conflict: b };
-    }
-  }
-  return { available: true, conflict: null };
-};
-
-// For a given date + timing, list all cleaners who ARE available (no conflicts).
-// Returns array of { cleaner, available: bool, conflict: {...} | null }
-const checkAllCleanersAvailability = (allCleaners, dateStr, requestedTiming, savedDays, bookings, currentDate) => {
-  return allCleaners.map(c => {
-    const check = checkCleanerAvailability(c, dateStr, requestedTiming, savedDays, bookings, currentDate);
-    return { cleaner: c, ...check };
-  });
-};
-
-// Compute the next N dates on which a contract would fire.
-// Used for the "booking preview" when creating a contract.
-const previewContractDates = (contract, nDates = 6) => {
-  if (!contract || !contract.daysOfWeek || contract.daysOfWeek.length === 0) return [];
-  const results = [];
-  const start = new Date((contract.startDate || new Date().toISOString().split('T')[0]) + 'T12:00:00');
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const cursor = new Date(Math.max(start.getTime(), today.getTime()));
-  // Scan up to 180 days ahead
-  for (let i = 0; i < 180 && results.length < nDates; i++) {
-    const dateStr = cursor.toISOString().slice(0, 10);
-    if (contractRunsOnDate(contract, dateStr)) {
-      results.push(dateStr);
-    }
-    cursor.setDate(cursor.getDate() + 1);
-  }
-  return results;
-};
-
-// =====================================================================
-// DAILY BOOKING SUGGESTION ENGINE
-// Matches a recurring_client pattern against a target date and returns
-// { match, confidence, status, reason }.
-// =====================================================================
-const DAY_NAME_TO_IDX = {
-  sunday: 0, sun: 0, monday: 1, mon: 1, tuesday: 2, tue: 2,
-  wednesday: 3, wed: 3, thursday: 4, thu: 4, friday: 5, fri: 5, saturday: 6, sat: 6,
-};
-const dayNameToIdx = (name) => {
-  if (!name) return null;
-  const key = String(name).toLowerCase().trim().split(/[\s(]/)[0];
-  return DAY_NAME_TO_IDX[key] ?? null;
-};
-const daysBetween = (a, b) => Math.round((new Date(a + 'T12:00:00') - new Date(b + 'T12:00:00')) / 86400000);
-
-// Returns { match: bool, status: '🟢 DUE TODAY'|'🟡 LIKELY DUE'|'🔴 OVERDUE'|'⚪ NOT DUE',
-//           confidence: 'HIGH'|'MEDIUM'|'LOW', reason: string }
-const matchPatternToDate = (pattern, targetDateStr, todayStr) => {
-  if (!pattern || !pattern.cadence) return { match: false, status: '⚪ NOT DUE', confidence: 'LOW', reason: 'Insufficient data' };
-  const target = new Date(targetDateStr + 'T12:00:00');
-  const targetDay = target.getDay();
-  const patternDay = pattern.day_of_week && pattern.day_of_week !== 'ALL DAYS' ? dayNameToIdx(pattern.day_of_week) : null;
-  const lastBooking = pattern.last_booking_date || null;
-  const timePct = pattern.time_pct || 0;
-  const cleanerPct = pattern.cleaner_pct || 0;
-  const strongHistory = cleanerPct >= 75 && timePct >= 60;
-  const baseConf = strongHistory ? 'HIGH' : (cleanerPct >= 40 ? 'MEDIUM' : 'LOW');
-
-  // ---------- DAILY ----------
-  if (pattern.cadence === 'DAILY') {
-    // Fire every day (except weekend-only if historical shows none). Default: due today.
-    if (!lastBooking) return { match: true, status: '🟢 DUE TODAY', confidence: 'HIGH', reason: `Daily client — no recent record` };
-    const since = daysBetween(targetDateStr, lastBooking);
-    if (since <= 0) return { match: false, status: '✅ BOOKED', confidence: baseConf, reason: `Already booked for this date` };
-    if (since === 1) return { match: true, status: '🟢 DUE TODAY', confidence: 'HIGH', reason: `Daily client — last visit yesterday` };
-    if (since <= 3) return { match: true, status: '🟢 DUE TODAY', confidence: 'HIGH', reason: `Daily client — ${since} days since last visit` };
-    if (since <= 7) return { match: true, status: '🔴 OVERDUE', confidence: 'HIGH', reason: `Daily client — ${since} days since last visit, overdue` };
-    return { match: true, status: '🔴 OVERDUE', confidence: 'HIGH', reason: `Daily client — ${since} days since last visit, LONG OVERDUE` };
-  }
-
-  // ---------- WEEKLY ----------
-  if (pattern.cadence === 'WEEKLY') {
-    if (patternDay === null) return { match: false, status: '⚪ NOT DUE', confidence: 'LOW', reason: 'Missing day of week' };
-    if (targetDay !== patternDay) return { match: false, status: '⚪ NOT DUE', confidence: baseConf, reason: `Weekly ${pattern.day_of_week} client — not their day` };
-    if (!lastBooking) return { match: true, status: '🟡 LIKELY DUE', confidence: baseConf, reason: `Weekly ${pattern.day_of_week} pattern — no recent record, but matches cycle` };
-    const since = daysBetween(targetDateStr, lastBooking);
-    if (since === 0) return { match: false, status: '✅ BOOKED', confidence: baseConf, reason: `Already booked for this date` };
-    if (since >= 6 && since <= 8) return { match: true, status: '🟢 DUE TODAY', confidence: 'HIGH', reason: `Weekly client — exactly ${since} days since last visit, strong pattern` };
-    if (since >= 9 && since <= 13) return { match: true, status: '🔴 OVERDUE', confidence: 'HIGH', reason: `Weekly client — ${since} days since last visit, overdue by ${since-7}d` };
-    if (since >= 14) return { match: true, status: '🔴 OVERDUE', confidence: 'HIGH', reason: `Weekly client — ${since} days since last visit, LONG OVERDUE` };
-    return { match: false, status: '⚪ NOT DUE', confidence: baseConf, reason: `Last visit only ${since} days ago` };
-  }
-
-  // ---------- BI-WEEKLY ----------
-  if (pattern.cadence === 'BI-WEEKLY') {
-    if (patternDay === null) return { match: false, status: '⚪ NOT DUE', confidence: 'LOW', reason: 'Missing day of week' };
-    if (targetDay !== patternDay) return { match: false, status: '⚪ NOT DUE', confidence: baseConf, reason: `Bi-weekly ${pattern.day_of_week} — not their day` };
-    if (!lastBooking) return { match: true, status: '🟡 LIKELY DUE', confidence: 'MEDIUM', reason: `Bi-weekly ${pattern.day_of_week} pattern — no recent record, suggesting as possible` };
-    const since = daysBetween(targetDateStr, lastBooking);
-    if (since === 0) return { match: false, status: '✅ BOOKED', confidence: baseConf, reason: `Already booked for this date` };
-    if (since >= 13 && since <= 15) return { match: true, status: '🟢 DUE TODAY', confidence: 'HIGH', reason: `Bi-weekly client — exactly ${since} days since last visit, matches cycle` };
-    if (since >= 16 && since <= 20) return { match: true, status: '🔴 OVERDUE', confidence: 'HIGH', reason: `Bi-weekly client — ${since} days since last visit, overdue` };
-    if (since >= 21) return { match: true, status: '🔴 OVERDUE', confidence: 'HIGH', reason: `Bi-weekly client — ${since} days since last visit, LONG OVERDUE` };
-    return { match: false, status: '⚪ NOT DUE', confidence: baseConf, reason: `Last visit only ${since} days ago, not due yet` };
-  }
-
-  // ---------- MONTHLY ----------
-  if (pattern.cadence === 'MONTHLY') {
-    if (patternDay === null) return { match: false, status: '⚪ NOT DUE', confidence: 'LOW', reason: 'Missing day of week' };
-    if (targetDay !== patternDay) return { match: false, status: '⚪ NOT DUE', confidence: baseConf, reason: `Monthly ${pattern.day_of_week} — not their day` };
-    if (!lastBooking) return { match: true, status: '🟡 LIKELY DUE', confidence: 'MEDIUM', reason: `Monthly ${pattern.day_of_week} pattern — no recent record` };
-    const since = daysBetween(targetDateStr, lastBooking);
-    if (since === 0) return { match: false, status: '✅ BOOKED', confidence: baseConf, reason: `Already booked for this date` };
-    if (since >= 25 && since <= 35) return { match: true, status: '🟢 DUE TODAY', confidence: 'HIGH', reason: `Monthly client — ${since} days since last visit, matches cycle` };
-    if (since >= 36 && since <= 50) return { match: true, status: '🔴 OVERDUE', confidence: 'HIGH', reason: `Monthly client — ${since} days since last visit, overdue` };
-    if (since >= 51) return { match: true, status: '🔴 OVERDUE', confidence: 'HIGH', reason: `Monthly client — ${since} days since last visit, LONG OVERDUE` };
-    return { match: false, status: '⚪ NOT DUE', confidence: baseConf, reason: `Last visit only ${since} days ago, not due yet` };
-  }
-
-  return { match: false, status: '⚪ NOT DUE', confidence: 'LOW', reason: 'Unknown cadence' };
-};
-
-// Returns array of { pattern, status, confidence, reason, isBooked, bookingRow, conflict }
-// for a given target date. Checks against saved bookings + current day's bookings.
-const buildDailyPlan = (patterns, targetDateStr, savedDays, currentBookings, currentDateStr) => {
-  const todayBookings = targetDateStr === currentDateStr ? currentBookings : (savedDays[targetDateStr]?.bookings || []);
-  const normalizeName = (s) => (s || '').trim().toLowerCase();
-
-  return patterns
-    .filter(p => p.active !== false)
-    .map(pattern => {
-      const match = matchPatternToDate(pattern, targetDateStr, currentDateStr);
-      // Is this client already booked for the target date?
-      const existingBooking = todayBookings.find(b => normalizeName(b.clientName) === normalizeName(pattern.client_name));
-      const isBooked = !!existingBooking;
-      let status = match.status;
-      if (isBooked) status = '✅ BOOKED';
-
-      // Cleaner conflict detection on the suggested time
-      let conflict = null;
-      if (!isBooked && pattern.suggested_cleaner && pattern.suggested_time && match.match) {
-        const requested = parseTimingToMinutes(pattern.suggested_time);
-        if (requested) {
-          const conflictingBooking = todayBookings.find(b => {
-            if (!b.cleaner || !b.timing) return false;
-            if (normalizeName(b.cleaner) !== normalizeName(pattern.suggested_cleaner)) return false;
-            const bInterval = parseTimingToMinutes(b.timing);
-            return bInterval && intervalsOverlap(requested, bInterval);
-          });
-          if (conflictingBooking) {
-            conflict = {
-              cleaner: pattern.suggested_cleaner,
-              conflictWith: conflictingBooking.clientName,
-              conflictTiming: conflictingBooking.timing,
-            };
-          }
-        }
-      }
-
-      return { pattern, status, confidence: match.confidence, reason: match.reason, isBooked, bookingRow: existingBooking, conflict, match: match.match };
-    })
-    .filter(r => r.match || r.isBooked)
-    // ===== PRIORITIZE BY MOST ACTIVE CLIENT =====
-    // Sort each list so the most active clients (highest visit count in last 2 months)
-    // appear first. Tie-break by revenue so bigger clients also rise.
-    .sort((a, b) => {
-      const va = a.pattern.visits_2mo || 0;
-      const vb = b.pattern.visits_2mo || 0;
-      if (vb !== va) return vb - va;
-      return (b.pattern.rev_2mo || 0) - (a.pattern.rev_2mo || 0);
-    });
-};
-
-// =====================================================================
-// HISTORICAL PATTERN ANALYZER — "Who booked on past Sundays?"
-// Looks at the last N days of savedDays, filters to the same day-of-week
-// as the target date, groups by client, and suggests clients with 2+ visits.
-// Returns most common cleaner, time, rate, materials, payment per client.
-// =====================================================================
-const analyzeHistoricalPattern = (targetDateStr, savedDays, lookbackDays = 60) => {
-  if (!targetDateStr || !savedDays) return [];
-  const target = new Date(targetDateStr + 'T12:00:00');
-  const targetDOW = target.getDay(); // 0=Sun .. 6=Sat
-  const cutoff = new Date(target);
-  cutoff.setDate(cutoff.getDate() - lookbackDays);
-
-  // Already booked on target date? (we exclude those from suggestions)
-  const bookedOnTarget = new Set(
-    ((savedDays[targetDateStr] || {}).bookings || [])
-      .map(b => (b.clientName || '').trim().toLowerCase())
-      .filter(Boolean)
-  );
-
-  // Collect all bookings from matching day-of-week within the lookback window
-  const byClient = {};
-  Object.entries(savedDays).forEach(([dateStr, day]) => {
-    const d = new Date(dateStr + 'T12:00:00');
-    if (d.getDay() !== targetDOW) return;
-    if (d < cutoff || d >= target) return; // past window, excl. target itself
-    (day.bookings || []).forEach(b => {
-      const name = (b.clientName || '').trim();
-      if (!name) return;
-      const key = name.toLowerCase();
-      if (!byClient[key]) {
-        byClient[key] = {
-          clientName: name, clientId: b.clientId || null,
-          count: 0, dates: [],
-          cleaners: {}, timings: {}, rates: {}, materials: { yes: 0, no: 0 },
-          payments: {}, locations: {}, phones: {},
-          lats: [], lngs: [], totalRev: 0,
-        };
-      }
-      const c = byClient[key];
-      c.count += 1;
-      c.dates.push(dateStr);
-      if (b.cleaner) c.cleaners[b.cleaner] = (c.cleaners[b.cleaner] || 0) + 1;
-      if (b.timing) c.timings[b.timing] = (c.timings[b.timing] || 0) + 1;
-      if (b.pricePerHour != null) c.rates[b.pricePerHour] = (c.rates[b.pricePerHour] || 0) + 1;
-      c.materials[b.withMaterials ? 'yes' : 'no']++;
-      if (b.paymentType) c.payments[b.paymentType] = (c.payments[b.paymentType] || 0) + 1;
-      if (b.location) c.locations[b.location] = (c.locations[b.location] || 0) + 1;
-      if (b.phone) c.phones[b.phone] = (c.phones[b.phone] || 0) + 1;
-      if (b.lat != null) c.lats.push(b.lat);
-      if (b.lng != null) c.lngs.push(b.lng);
-      c.totalRev += Number(b.total || 0);
-    });
-  });
-
-  const mostCommon = (obj) => {
-    const entries = Object.entries(obj);
-    if (entries.length === 0) return null;
-    entries.sort((a, b) => b[1] - a[1]);
-    return { value: entries[0][0], count: entries[0][1], total: entries.reduce((s, e) => s + e[1], 0) };
-  };
-
-  const avg = (arr) => arr.length ? arr.reduce((s, n) => s + n, 0) / arr.length : null;
-
-  return Object.values(byClient)
-    // Include ANY client who booked at least once on the same day-of-week
-    // in the last 60 days. User wants even single-visit clients suggested.
-    .filter(c => c.count >= 1 && !bookedOnTarget.has(c.clientName.toLowerCase()))
-    .map(c => {
-      const cleaner = mostCommon(c.cleaners);
-      const timing = mostCommon(c.timings);
-      const rate = mostCommon(c.rates);
-      const payment = mostCommon(c.payments);
-      const location = mostCommon(c.locations);
-      const phone = mostCommon(c.phones);
-      const lastSeen = c.dates.sort().slice(-1)[0];
-      return {
-        clientName: c.clientName,
-        clientId: c.clientId,
-        count: c.count,
-        dates: c.dates.sort(),
-        lastSeen,
-        cleaner: cleaner?.value || '',
-        cleanerPct: cleaner ? Math.round(cleaner.count / cleaner.total * 100) : 0,
-        timing: timing?.value || '',
-        timingPct: timing ? Math.round(timing.count / timing.total * 100) : 0,
-        rate: rate ? Number(rate.value) : 25,
-        withMaterials: c.materials.yes > c.materials.no,
-        paymentType: payment?.value || 'ONLINE',
-        location: location?.value || '',
-        phone: phone?.value || '',
-        lat: c.lats.length ? avg(c.lats) : null,
-        lng: c.lngs.length ? avg(c.lngs) : null,
-        avgRev: c.totalRev / c.count,
-      };
-    })
-    .sort((a, b) => b.count - a.count || b.avgRev - a.avgRev);
-};
-
-// ===== PASSWORD GATE HELPERS =====
-// Hashes a plaintext password with SHA-256 and returns a hex string.
-// This way the password never gets stored in plaintext anywhere.
-const sha256Hex = async (plain) => {
-  if (!plain) return '';
-  const bytes = new TextEncoder().encode(plain);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
-};
-
-// Password gate screen — shown before the main app renders when the user hasn't
-// authenticated this session. Handles both "first-time setup" (no password yet)
-// and "returning user" (password already set).
-function PasswordGate({ companyInfo, saveCompanyInfo, onAuthenticated, colors }) {
-  const [mode, setMode] = React.useState(companyInfo?.appPasswordHash ? 'enter' : 'setup');
-  const [pwd, setPwd] = React.useState('');
-  const [pwd2, setPwd2] = React.useState('');
-  const [error, setError] = React.useState('');
-  const [busy, setBusy] = React.useState(false);
-  const [rememberMe, setRememberMe] = React.useState(true);
-
-  const submit = async (e) => {
-    e?.preventDefault();
-    setError('');
-    if (mode === 'setup') {
-      if (!pwd || pwd.length < 4) { setError('Password must be at least 4 characters'); return; }
-      if (pwd !== pwd2) { setError('Passwords don’t match'); return; }
-      setBusy(true);
-      try {
-        const hash = await sha256Hex(pwd);
-        await saveCompanyInfo({ ...companyInfo, appPasswordHash: hash });
-        if (rememberMe) { try { localStorage.setItem('sparkle_authed', '1'); } catch (e) {} }
-        onAuthenticated();
-      } catch (err) {
-        setError('Could not save password. Check your connection.');
-      }
-      setBusy(false);
-    } else {
-      setBusy(true);
-      const hash = await sha256Hex(pwd);
-      if (hash === companyInfo.appPasswordHash) {
-        if (rememberMe) { try { localStorage.setItem('sparkle_authed', '1'); } catch (e) {} }
-        onAuthenticated();
-      } else {
-        setError('Incorrect password');
-      }
-      setBusy(false);
-    }
-  };
-
-  return (
-    <div style={{
-      minHeight: '100vh',
-      background: `linear-gradient(135deg, ${colors.accent}, #0b3a2c)`,
-      display: 'flex',
-      alignItems: 'center',
-      justifyContent: 'center',
-      padding: '20px',
-      fontFamily: 'inherit',
-    }}>
-      <div style={{
-        background: 'white',
-        borderRadius: '16px',
-        padding: '40px 36px',
-        maxWidth: '420px',
-        width: '100%',
-        boxShadow: '0 20px 60px rgba(0, 0, 0, 0.3)',
-      }}>
-        <div style={{ textAlign: 'center', marginBottom: '24px' }}>
-          {companyInfo?.logoDataUrl && (
-            <img src={companyInfo.logoDataUrl} alt="logo" style={{ width: '64px', height: '64px', objectFit: 'contain', borderRadius: '12px', background: 'white', border: `1px solid ${colors.border}`, padding: '6px', marginBottom: '12px' }} />
-          )}
-          <h1 className="display-font" style={{ margin: 0, fontSize: '26px', fontWeight: 800, color: colors.accent }}>
-            {companyInfo?.name || 'AR Cleaning Services'}
-          </h1>
-          <p style={{ margin: '6px 0 0', fontSize: '13px', color: colors.ink + '99' }}>
-            {mode === 'setup' ? 'First-time setup — create a password' : 'Enter your password to continue'}
-          </p>
-        </div>
-
-        <form onSubmit={submit} style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
-          <div>
-            <label style={{ fontSize: '12px', fontWeight: 700, color: colors.ink, display: 'block', marginBottom: '6px' }}>
-              {mode === 'setup' ? 'Create password' : 'Password'}
-            </label>
-            <input
-              type="password"
-              className="input"
-              value={pwd}
-              onChange={e => setPwd(e.target.value)}
-              autoFocus
-              placeholder={mode === 'setup' ? 'At least 4 characters' : 'Enter password'}
-              style={{ fontSize: '16px', padding: '12px 14px', width: '100%' }}
-            />
-          </div>
-          {mode === 'setup' && (
-            <div>
-              <label style={{ fontSize: '12px', fontWeight: 700, color: colors.ink, display: 'block', marginBottom: '6px' }}>Confirm password</label>
-              <input
-                type="password"
-                className="input"
-                value={pwd2}
-                onChange={e => setPwd2(e.target.value)}
-                placeholder="Type the password again"
-                style={{ fontSize: '16px', padding: '12px 14px', width: '100%' }}
-              />
-            </div>
-          )}
-          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '13px', color: colors.ink + 'CC', cursor: 'pointer' }}>
-            <input type="checkbox" checked={rememberMe} onChange={e => setRememberMe(e.target.checked)} style={{ transform: 'scale(1.1)' }} />
-            Keep me signed in on this device
-          </label>
-          {error && (
-            <div style={{ background: '#FEE2E2', color: '#991B1B', padding: '10px 14px', borderRadius: '8px', fontSize: '13px', fontWeight: 600 }}>
-              {error}
-            </div>
-          )}
-          <button
-            type="submit"
-            className="btn btn-primary"
-            disabled={busy}
-            style={{ fontSize: '15px', padding: '12px', fontWeight: 700, marginTop: '4px' }}
-          >
-            {busy ? 'Please wait…' : (mode === 'setup' ? 'Set password & continue' : 'Unlock app')}
-          </button>
-        </form>
-
-        <p style={{ margin: '20px 0 0', fontSize: '11px', color: colors.ink + '77', textAlign: 'center' }}>
-          {mode === 'setup'
-            ? '🔒 This password syncs across all your devices. Keep it safe — recovery requires Supabase access.'
-            : 'Forgot your password? Reset it in Supabase SQL Editor by clearing appPasswordHash from the company table.'}
-        </p>
-      </div>
-    </div>
-  );
-}
-
-// ===== ADMIN URL DETECTION =====
-// If the URL contains ?admin, ?role=admin, or #admin → the user sees only
-// the Bookings, Plan, Deployment and Pending tabs. Owner sees all tabs.
-// This is a soft gate for UI simplicity, not security — anyone who edits the
-// URL can see the owner view. For real security, add Supabase Auth later.
-const detectIsAdminMode = () => {
-  try {
-    const search = (typeof window !== 'undefined' && window.location.search) || '';
-    const hash = (typeof window !== 'undefined' && window.location.hash) || '';
-    if (/[?&]admin(=|&|$)/i.test(search)) return true;
-    if (/[?&]role=admin\b/i.test(search)) return true;
-    if (/#admin\b/i.test(hash)) return true;
-    return false;
-  } catch (e) { return false; }
-};
-const ADMIN_ALLOWED_VIEWS = ['input', 'plan', 'deployment', 'cleaners', 'clients'];
 
 export default function CleaningApp() {
   const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
   const [bookings, setBookings] = useState([emptyBooking()]);
   const [view, setView] = useState('input');
-  // Admin mode = computed once at mount from the URL
-  const isAdminMode = React.useMemo(detectIsAdminMode, []);
-  // Guard: if admin somehow has `view` pointing to a restricted tab, force to 'input'
-  React.useEffect(() => {
-    if (isAdminMode && !ADMIN_ALLOWED_VIEWS.includes(view)) {
-      setView('input');
-    }
-  }, [isAdminMode, view]);
-  // ===== APP-WIDE PASSWORD GATE =====
-  // Session flag — true after the user types the correct password this session.
-  // Stored in localStorage so a device "remembers" its login until Logout.
-  const [isAuthed, setIsAuthed] = useState(() => {
-    try { return localStorage.getItem('sparkle_authed') === '1'; } catch (e) { return false; }
-  });
-  const logout = () => {
-    try { localStorage.removeItem('sparkle_authed'); } catch (e) {}
-    setIsAuthed(false);
-  };
   const [savedDays, setSavedDays] = useState({});
   const [clients, setClients] = useState([]);
   const [contracts, setContracts] = useState([]);
-  // Daily Booking Suggestion Engine — the 53 recurring patterns from Supabase
-  const [recurringClients, setRecurringClients] = useState([]);
-  // Smart Day Builder: scheduledBookings = pre-booked future appointments
-  // Each one: { id, clientId, clientName, phone, location, lat, lng, date, timing, cleaner,
-  //            pricePerHour, pickupType, withMaterials, paymentType, notes, reminderPref,
-  //            reminderSent, autoAdded, status: 'pending'|'added'|'cancelled' }
-  const [scheduledBookings, setScheduledBookings] = useState([]);
-  // Tracks dates we've already auto-run contracts/scheduled for, so we don't duplicate.
-  // Shape: Set of 'YYYY-MM-DD' strings. In-memory only (resets on refresh — safe).
-  const [autoRunDates] = useState(() => new Set());
-  // Smart Day Builder panel open/closed (per-day — resets on date change)
-  const [smartBuilderDismissed, setSmartBuilderDismissed] = useState(false);
-  // (Smart Suggestions off-switch is derived from companyInfo further down —
-  //  it's cloud-synced so it applies to every device at once.)
   const [statusMsg, setStatusMsg] = useState('');
   const [clientPickerFor, setClientPickerFor] = useState(null);
   const [bookingPinFor, setBookingPinFor] = useState(null);
@@ -730,6 +137,17 @@ export default function CleaningApp() {
     if (h.startsWith('driver-') || h === 'driver') return { kind: 'driver', slug: h };
     return { kind: 'admin' };
   }, [routeHash]);
+
+  // ============ ADMIN (ASSISTANT) MODE ============
+  // Detected via `?admin` in the URL query string (e.g. sparkle-ops-gamma.vercel.app/?admin).
+  // Admin has FULL ACCESS to every tab (same as owner) EXCEPT the data-export buttons —
+  // she can read/edit/add/delete bookings, invoices, expenses, etc. but cannot download
+  // Excel/CSV exports of the business data.
+  // The owner view (no ?admin, no hash) is unrestricted.
+  const isAdminMode = React.useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).has('admin');
+  }, []);
   const [companyInfo, setCompanyInfo] = useState({
     name: 'AR Cleaning Services',
     address: 'Office 92, M-floor Al Jazeera Bldg, Abu Dhabi City, UAE',
@@ -764,13 +182,10 @@ export default function CleaningApp() {
         if (clientsRaw) setClients(JSON.parse(clientsRaw));
         const contractsRaw = localStorage.getItem('sparkle_contracts');
         if (contractsRaw) {
-          // Migrate on load: add cleaners[] array + default frequency='weekly' for old contracts
+          // Migrate every contract to have a `cleaners` array (multi-cleaner support)
           const parsed = JSON.parse(contractsRaw);
           setContracts(Array.isArray(parsed) ? parsed.map(normalizeContract) : []);
         }
-        // Smart Day Builder: load scheduled (future) bookings from localStorage
-        const scheduledRaw = localStorage.getItem('sparkle_scheduled_bookings');
-        if (scheduledRaw) setScheduledBookings(JSON.parse(scheduledRaw));
         const homesRaw = localStorage.getItem('sparkle_cleaner_homes');
         if (homesRaw) setCleanerHomes(JSON.parse(homesRaw));
         const officeRaw = localStorage.getItem('sparkle_office');
@@ -817,50 +232,19 @@ export default function CleaningApp() {
         // Contracts
         const { data: contractsData, error: contractsErr } = await supabase.from('contracts').select('*');
         if (!contractsErr && contractsData) {
+          // Multi-cleaner: `cleaners` column may not yet exist in Supabase.
+          // If present, use it; otherwise normalizeContract builds it from `cleaner`.
           const cs = contractsData.map(c => normalizeContract({
             id: c.id, clientId: c.client_id, clientName: c.client_name, cleaner: c.cleaner,
             cleaners: Array.isArray(c.cleaners) ? c.cleaners : undefined,
             daysOfWeek: c.days_of_week || [], timing: c.timing || '',
             pricePerHour: c.price_per_hour || 25, withMaterials: c.with_materials || false,
             paymentType: c.payment_type || 'ONLINE', active: c.active !== false,
-            // NEW: frequency column. If not in DB yet (older schema), defaults to 'weekly'.
-            frequency: c.frequency || 'weekly',
             startDate: c.start_date || ''
           }));
           setContracts(cs);
           try { localStorage.setItem('sparkle_contracts', JSON.stringify(cs)); } catch (e) {}
         }
-
-        // Daily Booking Suggestion Engine — recurring_clients patterns.
-        // Table may not exist yet (user runs the setup SQL separately). Fail silently.
-        try {
-          const { data: rcData, error: rcErr } = await supabase.from('recurring_clients').select('*').order('rev_2mo', { ascending: false });
-          if (!rcErr && rcData) {
-            setRecurringClients(rcData);
-            try { localStorage.setItem('sparkle_recurring_clients', JSON.stringify(rcData)); } catch (e) {}
-          }
-        } catch (e) { /* table doesn't exist yet */ }
-
-        // Smart Day Builder: load scheduled (future) bookings from Supabase.
-        // Table may not exist yet — the error is caught silently so the app still works
-        // on localStorage until the user runs the SQL to create the table.
-        try {
-          const { data: schedData, error: schedErr } = await supabase.from('scheduled_bookings').select('*');
-          if (!schedErr && schedData) {
-            const sb = schedData.map(s => ({
-              id: s.id, clientId: s.client_id, clientName: s.client_name,
-              phone: s.phone || '', location: s.location || '', lat: s.lat, lng: s.lng,
-              date: s.date, timing: s.timing || '', cleaner: s.cleaner || '',
-              pricePerHour: s.price_per_hour || 25, pickupType: s.pickup_type || 'OFFICE',
-              withMaterials: s.with_materials || false, paymentType: s.payment_type || 'ONLINE',
-              notes: s.notes || '', reminderPref: s.reminder_pref !== false,
-              reminderSent: s.reminder_sent || false, autoAdded: s.auto_added || false,
-              status: s.status || 'pending',
-            }));
-            setScheduledBookings(sb);
-            try { localStorage.setItem('sparkle_scheduled_bookings', JSON.stringify(sb)); } catch (e) {}
-          }
-        } catch (e) { /* table doesn't exist yet, fall back to localStorage */ }
 
         // Cleaner homes
         const { data: homesData, error: homesErr } = await supabase.from('cleaner_homes').select('*');
@@ -998,21 +382,9 @@ export default function CleaningApp() {
   };
 
   const saveDay = async () => {
-    // ADMIN GUARD: block saving to any past date
-    if (isAdminMode) {
-      const today = new Date().toISOString().split('T')[0];
-      if (date < today) {
-        alert('Admin cannot modify past bookings. This day is read-only.');
-        return;
-      }
-    }
     const newSaved = { ...savedDays, [date]: { bookings, savedAt: new Date().toISOString() } };
     setSavedDays(newSaved);
     try { localStorage.setItem('sparkle_all_days', JSON.stringify(newSaved)); } catch (e) {}
-    // Learn: update last_booking_date in recurring_clients for any client who got booked today
-    bookings.forEach(b => {
-      if (b.clientName) recordBookingForLearning(b.clientName, date);
-    });
     setCloudStatus('syncing');
     try {
       const { error } = await supabase.from('days').upsert({ date, bookings, saved_at: new Date().toISOString() });
@@ -1030,25 +402,12 @@ export default function CleaningApp() {
   const clearDay = () => { if (confirm('Clear bookings for this day?')) setBookings([emptyBooking()]); };
 
   const loadDate = (d) => {
-    // ADMIN GUARD: block navigation to any date older than today
-    if (isAdminMode) {
-      const todayStr = new Date().toISOString().split('T')[0];
-      if (d < todayStr) {
-        alert('Admin access is limited to today and future dates. Past dates are view-only via the owner account.');
-        return;
-      }
-    }
     setDate(d);
     if (savedDays[d]) setBookings(savedDays[d].bookings);
     else setBookings([emptyBooking()]);
   };
 
-  // Compute the current day's read-only status for admin
-  const todayStr = new Date().toISOString().split('T')[0];
-  const isDayReadOnlyForAdmin = isAdminMode && date < todayStr;
-
   const saveClients = async (next) => {
-    if (isAdminMode) { alert('Admin cannot modify the clients list.'); return; }
     setClients(next);
     try { localStorage.setItem('sparkle_clients', JSON.stringify(next)); } catch (e) {}
     setCloudStatus('syncing');
@@ -1080,7 +439,6 @@ export default function CleaningApp() {
   };
 
   const saveContracts = async (next) => {
-    if (isAdminMode) { alert('Admin cannot modify contracts.'); return; }
     setContracts(next);
     try { localStorage.setItem('sparkle_contracts', JSON.stringify(next)); } catch (e) {}
     setCloudStatus('syncing');
@@ -1095,16 +453,16 @@ export default function CleaningApp() {
       if (next.length > 0) {
         const rows = next.map(c => ({
           id: c.id, client_id: c.clientId, client_name: c.clientName,
-          // Backward compat: save both `cleaner` (string) and `cleaners` (jsonb array)
+          // Save BOTH: `cleaner` (string, primary) for backward compat with existing Supabase schema,
+          // and `cleaners` (JSON array) for the new multi-cleaner feature.
+          // If the `contracts` table doesn't have a `cleaners` column yet, Supabase ignores the key.
+          // To make team contracts sync across devices, run once in Supabase SQL Editor:
+          //   ALTER TABLE contracts ADD COLUMN IF NOT EXISTS cleaners jsonb;
           cleaner: c.cleaner,
           cleaners: Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [c.cleaner].filter(Boolean),
           days_of_week: c.daysOfWeek || [], timing: c.timing || '',
           price_per_hour: c.pricePerHour || 25, with_materials: c.withMaterials || false,
           payment_type: c.paymentType || 'ONLINE', active: c.active !== false,
-          // NEW: frequency column. If Supabase doesn't have this column yet, Supabase ignores it.
-          // To sync frequency across devices, run once in SQL Editor:
-          //   ALTER TABLE contracts ADD COLUMN IF NOT EXISTS frequency TEXT DEFAULT 'weekly';
-          frequency: c.frequency || 'weekly',
           start_date: c.startDate || null
         }));
         const { error } = await supabase.from('contracts').upsert(rows);
@@ -1115,71 +473,6 @@ export default function CleaningApp() {
     } catch (e) {
       setCloudStatus('offline');
       console.error('Cloud sync error (contracts):', e);
-    }
-  };
-
-  // Daily Booking Suggestion Engine — update last_booking_date in Supabase
-  // when a matching booking is saved. This lets the engine "learn" over time.
-  const recordBookingForLearning = async (clientName, bookingDate) => {
-    if (!clientName || !bookingDate) return;
-    const normalize = (s) => (s || '').trim().toLowerCase();
-    const target = normalize(clientName);
-    const match = recurringClients.find(p => normalize(p.client_name) === target);
-    if (!match) return;
-    // Only update if the new booking is more recent than what's already stored
-    if (match.last_booking_date && match.last_booking_date >= bookingDate) return;
-    const next = recurringClients.map(p => p.id === match.id ? { ...p, last_booking_date: bookingDate } : p);
-    setRecurringClients(next);
-    try { localStorage.setItem('sparkle_recurring_clients', JSON.stringify(next)); } catch (e) {}
-    try {
-      await supabase.from('recurring_clients').update({ last_booking_date: bookingDate, updated_at: new Date().toISOString() }).eq('id', match.id);
-    } catch (e) { /* table may not exist yet */ }
-  };
-
-  // Smart Day Builder: persist scheduled (future) bookings — localStorage + Supabase.
-  // Falls back silently to localStorage if the `scheduled_bookings` table doesn't exist.
-  // To enable cloud sync across devices, run once in Supabase SQL Editor:
-  //   CREATE TABLE IF NOT EXISTS scheduled_bookings (
-  //     id TEXT PRIMARY KEY, client_id TEXT, client_name TEXT, phone TEXT,
-  //     location TEXT, lat NUMERIC, lng NUMERIC, date DATE, timing TEXT,
-  //     cleaner TEXT, price_per_hour NUMERIC, pickup_type TEXT,
-  //     with_materials BOOLEAN, payment_type TEXT, notes TEXT,
-  //     reminder_pref BOOLEAN DEFAULT true, reminder_sent BOOLEAN DEFAULT false,
-  //     auto_added BOOLEAN DEFAULT false, status TEXT DEFAULT 'pending'
-  //   );
-  const saveScheduledBookings = async (next) => {
-    setScheduledBookings(next);
-    try { localStorage.setItem('sparkle_scheduled_bookings', JSON.stringify(next)); } catch (e) {}
-    try {
-      setCloudStatus('syncing');
-      // Figure out what to delete from cloud (anything cloud has that local doesn't)
-      const { data: cloudSched } = await supabase.from('scheduled_bookings').select('id');
-      if (cloudSched !== null) {
-        const cloudIds = new Set((cloudSched || []).map(s => s.id));
-        const localIds = new Set(next.map(s => s.id));
-        const toDelete = [...cloudIds].filter(id => !localIds.has(id));
-        if (toDelete.length > 0) {
-          await supabase.from('scheduled_bookings').delete().in('id', toDelete);
-        }
-        if (next.length > 0) {
-          const rows = next.map(s => ({
-            id: s.id, client_id: s.clientId || null, client_name: s.clientName || '',
-            phone: s.phone || '', location: s.location || '', lat: s.lat || null, lng: s.lng || null,
-            date: s.date, timing: s.timing || '', cleaner: s.cleaner || '',
-            price_per_hour: Number(s.pricePerHour) || 25, pickup_type: s.pickupType || 'OFFICE',
-            with_materials: !!s.withMaterials, payment_type: s.paymentType || 'ONLINE',
-            notes: s.notes || '', reminder_pref: s.reminderPref !== false,
-            reminder_sent: !!s.reminderSent, auto_added: !!s.autoAdded,
-            status: s.status || 'pending',
-          }));
-          await supabase.from('scheduled_bookings').upsert(rows);
-        }
-        setCloudStatus('synced');
-        setLastSync(new Date());
-      }
-    } catch (e) {
-      // Table likely doesn't exist yet — localStorage still has the data, nothing to show
-      console.warn('scheduled_bookings cloud sync skipped (table may not exist):', e?.message || e);
     }
   };
 
@@ -1285,7 +578,6 @@ export default function CleaningApp() {
   // are visible from every laptop/device. Falls back silently to localStorage if the
   // table doesn't exist or the network is down — the UI never breaks.
   const saveCleanerProfiles = async (next) => {
-    if (isAdminMode) { alert('Admin cannot modify cleaner profiles.'); return; }
     setCleanerProfiles(next);
     try { localStorage.setItem('sparkle_cleaner_profiles', JSON.stringify(next)); } catch (e) {}
     setCloudStatus('syncing');
@@ -1327,33 +619,32 @@ export default function CleaningApp() {
   };
 
   const generateFromContracts = () => {
-    // CRITICAL: use contractRunsOnDate which respects frequency (weekly/biweekly) + startDate
-    const matching = contracts.filter(c => contractRunsOnDate(c, date));
+    const dayOfWeek = new Date(date).getDay();
+    const matching = contracts.filter(c => c.active && c.daysOfWeek.includes(dayOfWeek));
     if (matching.length === 0) { showStatus('No contracts for this day'); return; }
-    // Dedupe by unique key (clientId + cleaner + timing) so re-running is safe.
-    const existingKeys = new Set(
-      bookings.filter(b => b.clientName || b.clientId).map(b => bookingDedupeKey(b, date))
+    // Multi-cleaner: a contract may have 2+ cleaners (team contracts). We generate
+    // ONE booking per (clientId + cleaner) pair so each cleaner has her own row for
+    // payroll/deployment. The duplicate check also uses (clientId + cleaner) so
+    // re-running Auto-fill is safe and never creates duplicates.
+    const existingPairs = new Set(
+      bookings.filter(b => b.clientId && b.cleaner).map(b => `${b.clientId}::${b.cleaner}`)
     );
     const newBookings = [];
     matching.forEach(c => {
       const client = clients.find(cl => cl.id === c.clientId);
-      // Multi-cleaner: one booking per cleaner on the contract
       const cleaners = Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [c.cleaner];
       cleaners.forEach(cleanerName => {
-        const trial = {
+        const key = `${c.clientId}::${cleanerName}`;
+        if (existingPairs.has(key)) return;
+        existingPairs.add(key);
+        newBookings.push({
           ...emptyBooking(),
           cleaner: cleanerName,
           timing: c.timing,
           clientId: c.clientId,
           clientName: c.clientName,
-        };
-        if (existingKeys.has(bookingDedupeKey(trial, date))) return;
-        existingKeys.add(bookingDedupeKey(trial, date));
-        newBookings.push({
-          ...trial,
           location: client?.address || '',
           phone: client?.phone || '',
-          lat: client?.lat, lng: client?.lng,
           pricePerHour: c.pricePerHour,
           withMaterials: c.withMaterials,
           paymentType: c.paymentType,
@@ -1365,231 +656,6 @@ export default function CleaningApp() {
     setBookings([...cleanedExisting, ...newBookings]);
     showStatus(`✓ Added ${newBookings.length} contract booking${newBookings.length > 1 ? 's' : ''}`);
   };
-
-  // ============================================================================
-  // ===== SMART DAY BUILDER — PATTERN DETECTION & AUTO-RUN LOGIC =============
-  // ============================================================================
-
-  // Collect ALL historical bookings (today's bookings + all savedDays).
-  // Returns a flat array of { clientId, clientName, date (Date), timing, cleaner, pricePerHour, ... }
-  const allHistoricalBookings = React.useMemo(() => {
-    const out = [];
-    Object.entries(savedDays || {}).forEach(([d, dayData]) => {
-      (dayData.bookings || []).forEach(b => {
-        if (!b.clientName && !b.clientId) return;
-        out.push({ ...b, date: d });
-      });
-    });
-    // Also include today's unsaved bookings so pattern uses the latest info
-    bookings.forEach(b => {
-      if (!b.clientName && !b.clientId) return;
-      // Don't double-count if date is in savedDays
-      if (!(savedDays || {})[date]) out.push({ ...b, date });
-    });
-    return out;
-  }, [savedDays, bookings, date]);
-
-  // Classify a single client's cadence from past bookings.
-  // Returns: { cadence, visits, avgGap, topWeekday, topWeekdayPct, lastVisit, suggestedTime, suggestedCleaner }
-  const classifyClient = (clientVisits) => {
-    if (!clientVisits || clientVisits.length === 0) return null;
-    const sorted = [...clientVisits].sort((a, b) => a.date.localeCompare(b.date));
-    const n = sorted.length;
-    const dates = sorted.map(v => new Date(v.date + 'T12:00:00'));
-    // Gaps between visits in days
-    const gaps = [];
-    for (let i = 1; i < dates.length; i++) {
-      gaps.push(Math.round((dates[i] - dates[i-1]) / 86400000));
-    }
-    const avgGap = gaps.length > 0 ? gaps.reduce((s, g) => s + g, 0) / gaps.length : null;
-    // Preferred weekday
-    const wdCounts = {};
-    sorted.forEach(v => {
-      const wd = new Date(v.date + 'T12:00:00').getDay();
-      wdCounts[wd] = (wdCounts[wd] || 0) + 1;
-    });
-    const topWeekday = Object.entries(wdCounts).sort((a, b) => b[1] - a[1])[0];
-    const topWd = topWeekday ? Number(topWeekday[0]) : null;
-    const topWdPct = topWeekday ? (topWeekday[1] / n * 100) : 0;
-    // Most common timing (string) and cleaner
-    const timeCounts = {};
-    const cleanerCounts = {};
-    sorted.forEach(v => {
-      if (v.timing) timeCounts[v.timing] = (timeCounts[v.timing] || 0) + 1;
-      if (v.cleaner) cleanerCounts[v.cleaner] = (cleanerCounts[v.cleaner] || 0) + 1;
-    });
-    const topTime = Object.entries(timeCounts).sort((a, b) => b[1] - a[1])[0];
-    const topCleaner = Object.entries(cleanerCounts).sort((a, b) => b[1] - a[1])[0];
-    // Classify cadence
-    let cadence = 'ONE-OFF';
-    if (n === 1) cadence = 'ONE-OFF';
-    else if (n >= 10 && avgGap && avgGap <= 1.8) cadence = 'DAILY';
-    else if (avgGap && avgGap >= 2 && avgGap <= 4) cadence = 'SEMI-WEEKLY';
-    else if (avgGap && avgGap >= 5 && avgGap <= 9 && topWdPct >= 60) cadence = 'WEEKLY';
-    else if (avgGap && avgGap >= 11 && avgGap <= 17 && topWdPct >= 50) cadence = 'BI-WEEKLY';
-    else if (avgGap && avgGap >= 25 && avgGap <= 35) cadence = 'MONTHLY';
-    else if (avgGap && avgGap > 35) cadence = 'RARE';
-    else cadence = 'IRREGULAR';
-    return {
-      cadence, visits: n, avgGap,
-      topWeekday: topWd, topWeekdayPct: topWdPct,
-      lastVisit: sorted[sorted.length - 1].date,
-      suggestedTime: topTime ? topTime[0] : '',
-      suggestedCleaner: topCleaner ? topCleaner[0] : '',
-      suggestedPricePerHour: sorted[sorted.length - 1].pricePerHour || 25,
-      suggestedPickupType: sorted[sorted.length - 1].pickupType || 'OFFICE',
-      suggestedWithMaterials: sorted[sorted.length - 1].withMaterials || false,
-    };
-  };
-
-  // Compute smart suggestions for the current date: pattern-based clients likely due today
-  // who are NOT already in bookings and NOT covered by contracts or pre-scheduled.
-  // Returns array of { clientId, clientName, phone, location, lat, lng, cadence, reason, suggestedTime, suggestedCleaner, ... }
-  const smartSuggestions = React.useMemo(() => {
-    if (!date) return [];
-    const todayDate = new Date(date + 'T12:00:00');
-    const todayWeekday = todayDate.getDay();
-    // Clients already covered (don't suggest them):
-    const covered = new Set();
-    // By current bookings (either from auto-run contracts or manual)
-    bookings.forEach(b => { if (b.clientId) covered.add(b.clientId); });
-    // By pre-scheduled bookings for today
-    scheduledBookings.forEach(s => { if (s.date === date && s.clientId && s.status !== 'cancelled') covered.add(s.clientId); });
-    // By active contracts matching today
-    contracts.forEach(c => { if (c.active && c.daysOfWeek.includes(todayWeekday) && c.clientId) covered.add(c.clientId); });
-
-    // Group historical bookings by client (last 90 days only)
-    const cutoff = new Date(todayDate.getTime() - 90 * 86400000);
-    const byClient = {};
-    allHistoricalBookings.forEach(b => {
-      if (!b.clientId) return;
-      if (covered.has(b.clientId)) return;
-      const d = new Date(b.date + 'T12:00:00');
-      if (d < cutoff || d > todayDate) return; // past 90 days only, not future
-      if (!byClient[b.clientId]) byClient[b.clientId] = [];
-      byClient[b.clientId].push(b);
-    });
-
-    const suggestions = [];
-    Object.entries(byClient).forEach(([clientId, visits]) => {
-      const classification = classifyClient(visits);
-      if (!classification) return;
-      const { cadence, avgGap, topWeekday, topWeekdayPct, lastVisit, visits: n } = classification;
-      // Decide if "due" today
-      const daysSinceLast = Math.round((todayDate - new Date(lastVisit + 'T12:00:00')) / 86400000);
-      if (daysSinceLast <= 0) return; // already came today (shouldn't happen since filtered)
-      let shouldSuggest = false;
-      let reason = '';
-      if (cadence === 'DAILY') {
-        shouldSuggest = daysSinceLast >= 1;
-        reason = `Daily client · last visit ${daysSinceLast}d ago`;
-      } else if (cadence === 'SEMI-WEEKLY') {
-        shouldSuggest = daysSinceLast >= 2 && daysSinceLast <= 7;
-        reason = `Semi-weekly · last visit ${daysSinceLast}d ago · ${n} visits`;
-      } else if (cadence === 'WEEKLY') {
-        shouldSuggest = (todayWeekday === topWeekday) && (daysSinceLast >= 6);
-        reason = `Weekly · last visit ${daysSinceLast}d ago · ${Math.round(topWeekdayPct)}% on ${weekdayName(topWeekday)}s`;
-      } else if (cadence === 'BI-WEEKLY') {
-        shouldSuggest = (todayWeekday === topWeekday) && (daysSinceLast >= 12);
-        reason = `Bi-weekly · last visit ${daysSinceLast}d ago · usually ${weekdayName(topWeekday)}`;
-      } else if (cadence === 'MONTHLY') {
-        shouldSuggest = daysSinceLast >= 25;
-        reason = `Monthly · last visit ${daysSinceLast}d ago`;
-      }
-      if (!shouldSuggest) return;
-      const client = clients.find(c => c.id === clientId);
-      const lastVisitObj = visits.sort((a, b) => b.date.localeCompare(a.date))[0];
-      suggestions.push({
-        clientId,
-        clientName: lastVisitObj.clientName || client?.name || '',
-        phone: client?.phone || lastVisitObj.phone || '',
-        location: client?.address || lastVisitObj.location || '',
-        lat: client?.lat || lastVisitObj.lat,
-        lng: client?.lng || lastVisitObj.lng,
-        cadence, reason,
-        confidence: (cadence === 'DAILY' || cadence === 'SEMI-WEEKLY') ? 'high' : 'medium',
-        suggestedTime: classification.suggestedTime,
-        suggestedCleaner: classification.suggestedCleaner,
-        pricePerHour: classification.suggestedPricePerHour,
-        pickupType: classification.suggestedPickupType,
-        withMaterials: classification.suggestedWithMaterials,
-        lastVisit, daysSinceLast,
-      });
-    });
-    // Sort: high confidence first, then by cadence priority
-    const prio = { DAILY: 1, 'SEMI-WEEKLY': 2, WEEKLY: 3, 'BI-WEEKLY': 4, MONTHLY: 5 };
-    suggestions.sort((a, b) => (prio[a.cadence] || 9) - (prio[b.cadence] || 9));
-    return suggestions;
-  }, [date, bookings, scheduledBookings, contracts, clients, allHistoricalBookings]);
-
-  // Helper: weekday name from day index (0=Sunday)
-  function weekdayName(idx) {
-    return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][idx] || '';
-  }
-
-  // Auto-run on date change: add contracts for TODAY only (safety gate).
-  // Future dates do NOT auto-fill — they must be reviewed via the Plan tab, then
-  // confirmed manually via "+ Book". This prevents accidental duplicates/conflicts
-  // from propagating into future dates without the user seeing them first.
-  // Uses autoRunDates Set so each date runs only once per session.
-  useEffect(() => {
-    if (!date) return;
-    if (autoRunDates.has(date)) return;
-    autoRunDates.add(date);
-    setSmartBuilderDismissed(false);
-
-    // SAFETY GATE: only auto-fill TODAY. Future dates stay empty until manually filled.
-    const todayStr = new Date().toISOString().split('T')[0];
-    if (date !== todayStr) return;
-
-    // Build unique dedupe key set based on (client + date + timing + cleaner)
-    const existingKeys = new Set(
-      bookings.filter(b => b.clientName || b.clientId).map(b => bookingDedupeKey(b, date))
-    );
-    const toAdd = [];
-
-    // 1. Contracts matching today — use contractRunsOnDate (handles weekly/biweekly/startDate)
-    contracts.filter(c => contractRunsOnDate(c, date)).forEach(c => {
-      const client = clients.find(cl => cl.id === c.clientId);
-      // Multi-cleaner: one booking per cleaner on the contract
-      const cleaners = Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [c.cleaner];
-      cleaners.forEach(cleanerName => {
-        const trial = {
-          cleaner: cleanerName, timing: c.timing, clientId: c.clientId, clientName: c.clientName,
-        };
-        if (existingKeys.has(bookingDedupeKey(trial, date))) return;
-        existingKeys.add(bookingDedupeKey(trial, date));
-        toAdd.push({
-          ...emptyBooking(),
-          ...trial,
-          location: client?.address || '', phone: client?.phone || '',
-          lat: client?.lat, lng: client?.lng,
-          pricePerHour: c.pricePerHour, withMaterials: c.withMaterials, paymentType: c.paymentType,
-          source: 'contract',
-        });
-      });
-    });
-
-    // 2. Pre-scheduled bookings (Book Later) — INTENTIONALLY NOT AUTO-ADDED HERE.
-    //    These remain visible in the Plan tab as suggestions that need manual review
-    //    before being added to the actual booking list. User requested this safety gate.
-
-    if (toAdd.length > 0) {
-      const cleaned = bookings.filter(b => b.clientName || b.location);
-      setBookings([...cleaned, ...toAdd]);
-      // Mark scheduled bookings as autoAdded so they don't double-fire
-      const scheduledIdsAdded = toAdd.filter(b => b.scheduledId).map(b => b.scheduledId);
-      if (scheduledIdsAdded.length > 0) {
-        const next = scheduledBookings.map(s =>
-          scheduledIdsAdded.includes(s.id) ? { ...s, autoAdded: true, status: 'added' } : s
-        );
-        saveScheduledBookings(next);
-      }
-      showStatus(`✓ Auto-added ${toAdd.length} jobs (contracts + scheduled)`);
-    }
-  // Only re-run when date changes (not when bookings change) to avoid loops
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [date]);
 
   // ===== DERIVED STATE =====
   const bookingsWithCalc = bookings.filter(b => b.clientName || b.location).map(b => {
@@ -1609,13 +675,6 @@ export default function CleaningApp() {
       const p = (cleanerProfiles || {})[name];
       return !p || p.status !== 'Unavailable';
     });
-  }, [cleanerProfiles]);
-
-  // allStaff = EVERY staff member (including those marked Unavailable).
-  // Payroll uses this because staff on leave still get paid; the dropdowns don't.
-  const allStaff = React.useMemo(() => {
-    const custom = Object.keys(cleanerProfiles || {}).filter(n => !CLEANERS.includes(n));
-    return [...CLEANERS, ...custom];
   }, [cleanerProfiles]);
 
   // byCleaner groups today's bookings per cleaner for Deployment, Driver, etc.
@@ -1857,81 +916,22 @@ export default function CleaningApp() {
 
   const formatLongDate = (d) => new Date(d).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
 
-  // Export the Daily Report as Excel. If dateFrom/dateTo are provided, exports
-  // every day in that range from savedDays (plus current day if included).
-  // Otherwise, exports just the current day.
-  const exportDailyReportExcel = (opts = {}) => {
-    const dateFrom = opts.dateFrom || '';
-    const dateTo = opts.dateTo || '';
+  const exportDailyReportExcel = () => {
     const headers = ['DATE', 'CLEANER', 'TIMINGS', 'CLIENT', 'LOCATION', 'PHONE', 'MAT.', 'HRS', 'RATE', 'TOTAL (AED)', 'PAY', 'STATUS'];
-
-    // Helper to compute hours + total for a booking (same formula as runtime)
-    const enrich = (b) => {
-      const hours = parseHours(b.timing);
-      const total = hours * parseFloat(b.pricePerHour || 0);
-      return { ...b, hours, total };
-    };
-
-    let title;
-    let subtitle;
-    let rows = [];
-    let totalHoursSum = 0;
-    let totalRevSum = 0;
-    let fnamePart;
-
-    if (dateFrom || dateTo) {
-      // RANGE MODE: pull from savedDays
-      const from = dateFrom || '0000-01-01';
-      const to = dateTo || '9999-12-31';
-      const dates = Object.keys(savedDays || {})
-        .filter(d => d >= from && d <= to)
-        .sort();
-      // If current day is in range and not yet saved, include current bookings too
-      if (date >= from && date <= to && !savedDays[date]) {
-        dates.push(date);
-      }
-      dates.forEach(d => {
-        const dayBookings = d === date && !savedDays[date]
-          ? bookings
-          : (savedDays[d] && savedDays[d].bookings) || [];
-        dayBookings.filter(b => b.clientName || b.location).forEach(b => {
-          const e = enrich(b);
-          rows.push([
-            d, e.cleaner, e.timing, e.clientName, e.location, e.phone || '',
-            e.withMaterials ? 'Yes' : 'No', Number(e.hours), Number(e.pricePerHour),
-            Number(e.total.toFixed(2)), e.paymentType, e.paymentStatus || 'PENDING'
-          ]);
-          totalHoursSum += e.hours;
-          totalRevSum += e.total;
-        });
-      });
-      title = 'DAILY REPORTS — DATE RANGE';
-      subtitle = `${from === '0000-01-01' ? 'start' : from} → ${to === '9999-12-31' ? 'today' : to} · ${rows.length} jobs · ${dates.length} day${dates.length !== 1 ? 's' : ''}`;
-      fnamePart = `daily_reports_${dateFrom || 'start'}_to_${dateTo || 'today'}`;
-    } else {
-      // SINGLE DAY MODE: current date only
-      bookingsWithCalc.forEach(b => {
-        rows.push([
-          date, b.cleaner, b.timing, b.clientName, b.location, b.phone || '',
-          b.withMaterials ? 'Yes' : 'No', Number(b.hours), Number(b.pricePerHour),
-          Number(b.total.toFixed(2)), b.paymentType, b.paymentStatus || 'PENDING'
-        ]);
-      });
-      totalHoursSum = totalHours;
-      totalRevSum = totalRevenue;
-      title = 'DEPLOYMENT — DAILY REPORT';
-      subtitle = formatLongDate(date);
-      fnamePart = `daily_report_${date}`;
-    }
-
-    rows.push(['', '', '', '', '', '', 'TOTAL', Number(totalHoursSum.toFixed(1)), '', Number(totalRevSum.toFixed(2)), '', '']);
-    const widths = [12, 12, 12, 22, 32, 16, 8, 8, 8, 14, 10, 12];
-    const ws = buildStyledSheet(title, subtitle, headers, rows, widths, {
+    const dayNum = new Date(date).getDate();
+    const rows = bookingsWithCalc.map(b => [
+      dayNum, b.cleaner, b.timing, b.clientName, b.location, b.phone || '',
+      b.withMaterials ? 'Yes' : 'No', Number(b.hours), Number(b.pricePerHour),
+      Number(b.total.toFixed(2)), b.paymentType, b.paymentStatus || 'PENDING'
+    ]);
+    rows.push(['', '', '', '', '', '', 'TOTAL', Number(totalHours.toFixed(1)), '', Number(totalRevenue.toFixed(2)), '', '']);
+    const widths = [6, 12, 12, 22, 32, 16, 8, 8, 8, 14, 10, 12];
+    const ws = buildStyledSheet('DEPLOYMENT — DAILY REPORT', formatLongDate(date), headers, rows, widths, {
       totalRow: true, statusCol: 11, materialsCol: 6, priceCol: 9
     });
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Daily Report');
-    XLSX.writeFile(wb, `${fnamePart}.xlsx`);
+    XLSX.writeFile(wb, `daily_report_${date}.xlsx`);
     showStatus('✓ Excel downloaded');
   };
 
@@ -1956,9 +956,12 @@ export default function CleaningApp() {
   };
 
   const exportContractsExcel = () => {
-    const headers = ['CLIENT', 'CLEANER', 'DAYS', 'TIMING', 'RATE/HR', 'MAT.', 'PAYMENT', 'STATUS'];
+    const headers = ['CLIENT', 'CLEANER(S)', 'DAYS', 'TIMING', 'RATE/HR', 'MAT.', 'PAYMENT', 'STATUS'];
     const rows = contracts.map(c => [
-      c.clientName, c.cleaner, c.daysOfWeek.map(d => DAYS[d]).join(', '),
+      c.clientName,
+      // Join all cleaners for team contracts: "Leah + Eva"
+      (Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [c.cleaner].filter(Boolean)).join(' + '),
+      c.daysOfWeek.map(d => DAYS[d]).join(', '),
       c.timing, Number(c.pricePerHour), c.withMaterials ? 'Yes' : 'No',
       c.paymentType, c.active ? 'Active' : 'Paused'
     ]);
@@ -2014,83 +1017,26 @@ export default function CleaningApp() {
     showStatus('✓ Excel downloaded');
   };
 
-  // Export pending or paid payments as Excel. Accepts optional filter options
-  // so the Pending tab can respect the user's date range + mode choice.
-  // opts: { mode: 'outstanding'|'paid', dateFrom, dateTo, clientFilter }
-  const exportPendingExcel = (opts = {}) => {
-    const mode = opts.mode || 'outstanding';
-    const dateFrom = opts.dateFrom || '';
-    const dateTo = opts.dateTo || '';
-    const clientFilter = (opts.clientFilter || '').trim().toLowerCase();
-    const normClient = (s) => (s || '').trim().toLowerCase();
-
-    // Choose the base set based on mode
-    let list;
-    if (mode === 'paid') {
-      list = allBookingsWithDate.filter(b => b.paymentStatus === 'PAID' && b.total > 0);
-    } else {
-      list = allBookingsWithDate.filter(b => b.paymentStatus !== 'PAID' && b.paymentStatus !== 'CANCELLED' && b.total > 0);
-    }
-    // For Paid mode, the date range filters by paidDate (fallback to service date)
-    // For Outstanding mode, filters by service date
-    list = list.filter(b => {
-      if (clientFilter && normClient(b.clientName) !== clientFilter) return false;
-      const d = mode === 'paid' ? (b.paidDate || b.date) : b.date;
-      if (dateFrom && d < dateFrom) return false;
-      if (dateTo && d > dateTo) return false;
-      return true;
-    });
-
-    // Sort newest first
-    list.sort((a, b) => {
-      const aKey = mode === 'paid' ? (a.paidDate || a.date) : a.date;
-      const bKey = mode === 'paid' ? (b.paidDate || b.date) : b.date;
-      return bKey.localeCompare(aKey);
-    });
-
+  const exportPendingExcel = () => {
+    const pending = allBookingsWithDate.filter(b => b.paymentStatus !== 'PAID' && b.paymentStatus !== 'CANCELLED' && b.total > 0);
     const today = new Date().setHours(0, 0, 0, 0);
-    const headers = mode === 'paid'
-      ? ['PAID ON', 'SERVICE DATE', 'CLIENT', 'PHONE', 'LOCATION', 'CLEANER', 'TIMING', 'HRS', 'AMOUNT (AED)', 'METHOD']
-      : ['DATE', 'CLIENT', 'PHONE', 'LOCATION', 'CLEANER', 'TIMING', 'HRS', 'AMOUNT (AED)', 'PAY', 'DAYS OVERDUE'];
-    const rows = list.map(b => {
-      if (mode === 'paid') {
-        return [
-          b.paidDate || b.date, b.date,
-          b.clientName, b.phone || '', b.location, b.cleaner, b.timing,
-          Number(b.hours), Number(b.total.toFixed(2)), b.paymentType || 'ONLINE',
-        ];
-      }
+    const headers = ['DATE', 'CLIENT', 'PHONE', 'LOCATION', 'CLEANER', 'TIMING', 'HRS', 'AMOUNT (AED)', 'PAY', 'DAYS OVERDUE'];
+    const rows = pending.map(b => {
       const overdue = Math.floor((today - new Date(b.date).setHours(0, 0, 0, 0)) / (1000 * 60 * 60 * 24));
       return [
         b.date, b.clientName, b.phone || '', b.location, b.cleaner, b.timing,
         Number(b.hours), Number(b.total.toFixed(2)), b.paymentType, overdue > 0 ? overdue : 0
       ];
     });
-    const totalAmount = list.reduce((s, b) => s + b.total, 0);
-    if (mode === 'paid') {
-      rows.push(['', '', '', '', '', '', '', 'TOTAL', Number(totalAmount.toFixed(2)), '']);
-    } else {
-      rows.push(['', '', '', '', '', '', 'TOTAL OWED', Number(totalAmount.toFixed(2)), '', '']);
-    }
-
-    const widths = mode === 'paid'
-      ? [12, 12, 22, 18, 32, 14, 12, 8, 14, 10]
-      : [12, 22, 18, 32, 14, 12, 8, 14, 10, 14];
-
-    // Build a descriptive subtitle from the applied filters
-    const parts = [`${list.length} ${mode === 'paid' ? 'paid payments' : 'unpaid jobs'}`, `${totalAmount.toFixed(2)} AED`];
-    if (dateFrom || dateTo) parts.push(`${dateFrom || 'start'} → ${dateTo || 'today'}`);
-    if (opts.clientFilter) parts.push(`client: ${opts.clientFilter}`);
-
-    const title = mode === 'paid' ? 'SPARKLE OPERATIONS — PAID PAYMENTS' : 'SPARKLE OPERATIONS — PENDING PAYMENTS';
-    const ws = buildStyledSheet(title, parts.join(' · '), headers, rows, widths, {
-      totalRow: true, priceCol: mode === 'paid' ? 8 : 7
+    const totalAmount = pending.reduce((s, b) => s + b.total, 0);
+    rows.push(['', '', '', '', '', '', 'TOTAL OWED', Number(totalAmount.toFixed(2)), '', '']);
+    const widths = [12, 22, 18, 32, 14, 12, 8, 14, 10, 14];
+    const ws = buildStyledSheet('SPARKLE OPERATIONS — PENDING PAYMENTS', `${pending.length} unpaid jobs · ${totalAmount.toFixed(2)} AED outstanding`, headers, rows, widths, {
+      totalRow: true, priceCol: 7
     });
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, mode === 'paid' ? 'Paid Payments' : 'Pending Payments');
-    const fnameMode = mode === 'paid' ? 'paid' : 'pending';
-    const range = (dateFrom || dateTo) ? `_${dateFrom || 'start'}_to_${dateTo || 'today'}` : '';
-    XLSX.writeFile(wb, `${fnameMode}_payments${range}_${new Date().toISOString().split('T')[0]}.xlsx`);
+    XLSX.utils.book_append_sheet(wb, ws, 'Pending Payments');
+    XLSX.writeFile(wb, `pending_payments_${new Date().toISOString().split('T')[0]}.xlsx`);
     showStatus('✓ Excel downloaded');
   };
 
@@ -2469,9 +1415,11 @@ export default function CleaningApp() {
     // ===== SHEET 4: CONTRACTS =====
     if (contracts.length > 0) {
       const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
-      const headers = ['CLIENT', 'CLEANER', 'TIMING', 'DAYS', 'RATE/HR', 'MATERIALS', 'PAY TYPE', 'STATUS'];
+      const headers = ['CLIENT', 'CLEANER(S)', 'TIMING', 'DAYS', 'RATE/HR', 'MATERIALS', 'PAY TYPE', 'STATUS'];
       const rows = contracts.map(c => [
-        c.clientName, c.cleaner, c.timing,
+        c.clientName,
+        (Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [c.cleaner].filter(Boolean)).join(' + '),
+        c.timing,
         (c.daysOfWeek || []).map(d => dayNames[d]).join(', '),
         Number(c.pricePerHour), c.withMaterials ? 'Yes' : 'No', c.paymentType,
         c.active ? 'ACTIVE' : 'PAUSED'
@@ -2540,17 +1488,6 @@ export default function CleaningApp() {
 
   const printPage = () => window.print();
 
-  // ===== CLOUD-SYNCED SMART SUGGESTIONS TOGGLE =====
-  // Lives inside companyInfo (JSONB in Supabase) so one toggle affects every device
-  // the next time they load from cloud. No new DB column needed.
-  // DEFAULT: Smart Suggestions are OFF. The user turns them ON explicitly if desired.
-  // So the panel only shows when companyInfo.smartSuggestionsEnabled === true.
-  const smartSuggestionsEnabled = !!(companyInfo && companyInfo.smartSuggestionsEnabled);
-  const smartSuggestionsOff = !smartSuggestionsEnabled;
-  const toggleSmartSuggestionsOff = (shouldBeOff) => {
-    saveCompanyInfo({ ...companyInfo, smartSuggestionsEnabled: !shouldBeOff });
-  };
-
   const colors = {
     bg: '#FAF8F3', paper: '#FFFFFF', ink: '#1A1A1A', accent: '#0F4C3A',
     accentLight: '#E8F0EC', gold: '#C9A961', rust: '#B8472A', soft: '#F0EBE0',
@@ -2567,28 +1504,6 @@ export default function CleaningApp() {
   }
   if (route.kind === 'driver') {
     return <DriverSchedulePage slug={route.slug} savedDays={savedDays} bookings={bookings} date={date} companyInfo={companyInfo} cleanerHomes={cleanerHomes} officeAddress={officeAddress} />;
-  }
-
-  // ====== PASSWORD GATE ======
-  // Show the password screen before anything else if the user hasn't authenticated.
-  // Note: companyInfo must load from cloud first — otherwise we don't yet know if a
-  // password has been set. Show a tiny loading state until cloudStatus != 'connecting'.
-  if (!isAuthed) {
-    if (cloudStatus === 'connecting' && !companyInfo?.appPasswordHash) {
-      return (
-        <div style={{ minHeight: '100vh', background: colors.bg, display: 'flex', alignItems: 'center', justifyContent: 'center', fontFamily: 'inherit' }}>
-          <div style={{ color: colors.ink + '99', fontSize: '14px' }}>Loading…</div>
-        </div>
-      );
-    }
-    return (
-      <PasswordGate
-        companyInfo={companyInfo}
-        saveCompanyInfo={saveCompanyInfo}
-        onAuthenticated={() => setIsAuthed(true)}
-        colors={colors}
-      />
-    );
   }
 
   return (
@@ -2632,99 +1547,68 @@ export default function CleaningApp() {
               <p style={{ margin: '4px 0 0', fontSize: '13px', color: colors.ink + '99' }}>Daily operations · clients · earnings · expenses · {companyInfo.phone || 'Abu Dhabi'}</p>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-            {isAdminMode && (
-              <span style={{
-                background: '#DBEAFE',
-                color: '#1E40AF',
-                padding: '4px 10px',
-                borderRadius: '6px',
-                fontSize: '11px',
-                fontWeight: 800,
-                letterSpacing: '0.4px',
-                border: '1.5px solid #93C5FD',
-              }}>
-                👤 ADMIN MODE · today+future only
-              </span>
-            )}
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
             {statusMsg && <span style={{ fontSize: '13px', color: colors.accent, fontWeight: 600 }}>{statusMsg}</span>}
             <CloudSyncBadge status={cloudStatus} lastSync={lastSync} colors={colors} />
-            <input
-              type="date"
-              className="input"
-              value={date}
-              onChange={e => loadDate(e.target.value)}
-              min={isAdminMode ? todayStr : undefined}
-              style={{ width: 'auto' }}
-            />
-            {!isDayReadOnlyForAdmin && <button className="btn btn-primary" onClick={saveDay}><Save size={14} /> Save Day</button>}
-            <button
-              className="btn btn-sm"
-              onClick={() => { if (confirm('Sign out of this device?')) logout(); }}
-              title="Sign out"
-              style={{ padding: '6px 10px' }}
-            >
-              🔒 Logout
-            </button>
+            <input type="date" className="input" value={date} onChange={e => loadDate(e.target.value)} style={{ width: 'auto' }} />
+            <button className="btn btn-primary" onClick={saveDay}><Save size={14} /> Save Day</button>
           </div>
         </div>
         <div style={{ display: 'flex', marginTop: '16px', borderBottom: `1px solid ${colors.border}`, marginLeft: -32, marginRight: -32, paddingLeft: 32, paddingRight: 32, overflowX: 'auto' }}>
           <button className={`tab ${view === 'input' ? 'active' : ''}`} onClick={() => setView('input')}><Plus size={15} /> Bookings ({bookingsWithCalc.length})</button>
-          <button className={`tab ${view === 'plan' ? 'active' : ''}`} onClick={() => setView('plan')}>📅 Plan</button>
           <button className={`tab ${view === 'deployment' ? 'active' : ''}`} onClick={() => setView('deployment')}><Grid3x3 size={15} /> Deployment</button>
-          <button className={`tab ${view === 'cleaners' ? 'active' : ''}`} onClick={() => setView('cleaners')}><Users size={15} /> Cleaners</button>
+          <button className={`tab ${view === 'report' ? 'active' : ''}`} onClick={() => setView('report')}><FileText size={15} /> Daily Report</button>
           <button className={`tab ${view === 'clients' ? 'active' : ''}`} onClick={() => setView('clients')}><BookUser size={15} /> Clients ({clients.length})</button>
-          {!isAdminMode && <>
-            <button className={`tab ${view === 'driver' ? 'active' : ''}`} onClick={() => setView('driver')}><Truck size={15} /> Driver</button>
-            <button className={`tab ${view === 'pending' ? 'active' : ''}`} onClick={() => setView('pending')}><AlertCircle size={15} /> Pending</button>
-            <button className={`tab ${view === 'report' ? 'active' : ''}`} onClick={() => setView('report')}><FileText size={15} /> Daily Report</button>
-            <button className={`tab ${view === 'staff-links' ? 'active' : ''}`} onClick={() => setView('staff-links')}><Phone size={15} /> Staff Links</button>
-            <button className={`tab ${view === 'contracts' ? 'active' : ''}`} onClick={() => setView('contracts')}><Repeat size={15} /> Contracts ({contracts.filter(c=>c.active).length})</button>
-            <button className={`tab ${view === 'earnings' ? 'active' : ''}`} onClick={() => setView('earnings')}><TrendingUp size={15} /> Earnings</button>
-            <button className={`tab ${view === 'monthly' ? 'active' : ''}`} onClick={() => setView('monthly')}><CalendarDays size={15} /> Monthly Report</button>
-            <button className={`tab ${view === 'invoices' ? 'active' : ''}`} onClick={() => setView('invoices')}><Receipt size={15} /> Invoices</button>
-            <button className={`tab ${view === 'expenses' ? 'active' : ''}`} onClick={() => setView('expenses')}><Wallet size={15} /> Expenses</button>
-            <button className={`tab ${view === 'payroll' ? 'active' : ''}`} onClick={() => setView('payroll')}><Users size={15} /> Payroll</button>
-            <button className={`tab ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings size={15} /> Settings</button>
-          </>}
+          <button className={`tab ${view === 'cleaners' ? 'active' : ''}`} onClick={() => setView('cleaners')}><Users size={15} /> Cleaners</button>
+          <button className={`tab ${view === 'staff-links' ? 'active' : ''}`} onClick={() => setView('staff-links')}><Phone size={15} /> Staff Links</button>
+          <button className={`tab ${view === 'contracts' ? 'active' : ''}`} onClick={() => setView('contracts')}><Repeat size={15} /> Contracts ({contracts.filter(c=>c.active).length})</button>
+          <button className={`tab ${view === 'earnings' ? 'active' : ''}`} onClick={() => setView('earnings')}><TrendingUp size={15} /> Earnings</button>
+          <button className={`tab ${view === 'pending' ? 'active' : ''}`} onClick={() => setView('pending')}><AlertCircle size={15} /> Pending</button>
+          <button className={`tab ${view === 'monthly' ? 'active' : ''}`} onClick={() => setView('monthly')}><CalendarDays size={15} /> Monthly Report</button>
+          <button className={`tab ${view === 'driver' ? 'active' : ''}`} onClick={() => setView('driver')}><Truck size={15} /> Driver</button>
+          <button className={`tab ${view === 'invoices' ? 'active' : ''}`} onClick={() => setView('invoices')}><Receipt size={15} /> Invoices</button>
+          <button className={`tab ${view === 'expenses' ? 'active' : ''}`} onClick={() => setView('expenses')}><Wallet size={15} /> Expenses</button>
+          <button className={`tab ${view === 'payroll' ? 'active' : ''}`} onClick={() => setView('payroll')}><Users size={15} /> Payroll</button>
+          <button className={`tab ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings size={15} /> Settings</button>
         </div>
       </div>
 
       <div style={{ padding: '32px', maxWidth: '1400px', margin: '0 auto' }}>
-        {isDayReadOnlyForAdmin && (
+        {/* ADMIN BANNER — shown on every tab when ?admin is in the URL.
+            Tells the admin her access scope and cannot be dismissed. */}
+        {isAdminMode && (
           <div style={{
-            background: '#FEF3C7',
-            border: '2px solid #F59E0B',
+            background: 'linear-gradient(135deg, #DBEAFE 0%, #BFDBFE 100%)',
+            border: '2px solid #3B82F6',
             borderRadius: '10px',
-            padding: '12px 16px',
-            marginBottom: '16px',
+            padding: '10px 16px',
+            marginBottom: '20px',
             display: 'flex',
             alignItems: 'center',
-            gap: '10px',
+            gap: '12px',
+            flexWrap: 'wrap',
+            fontSize: '13px'
           }}>
-            <span style={{ fontSize: '20px' }}>🔒</span>
-            <div>
-              <div style={{ fontWeight: 800, color: '#78350F', fontSize: '14px' }}>Read-only view</div>
-              <div style={{ fontSize: '12px', color: '#92400E' }}>Admin cannot modify past bookings. Switch to today to add new bookings.</div>
-            </div>
+            <span style={{ fontSize: '20px' }}>🛡️</span>
+            <strong style={{ color: '#1E3A8A' }}>Admin mode</strong>
+            <span style={{ color: '#1E40AF' }}>· Full access to every tab · Data exports are disabled</span>
           </div>
         )}
-        {view === 'input' && <InputView bookings={bookings} setBookings={setBookings} bookingsWithCalc={bookingsWithCalc} updateBooking={updateBooking} addBooking={addBooking} removeBooking={removeBooking} clearDay={clearDay} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} activeCleaners={activeCleaners} allCleaners={allCleaners} clients={clients} saveClients={saveClients} setClientPickerFor={setClientPickerFor} setBookingPinFor={setBookingPinFor} contracts={contracts} generateFromContracts={generateFromContracts} exportEverythingExcel={exportEverythingExcel} companyInfo={companyInfo} scheduledBookings={scheduledBookings} saveScheduledBookings={saveScheduledBookings} smartSuggestions={smartSuggestions} smartBuilderDismissed={smartBuilderDismissed} setSmartBuilderDismissed={setSmartBuilderDismissed} smartSuggestionsOff={smartSuggestionsOff} isAdminMode={isAdminMode} isDayReadOnlyForAdmin={isDayReadOnlyForAdmin} />}
-        {view === 'plan' && <BookingPlanView recurringClients={recurringClients} savedDays={savedDays} setSavedDays={setSavedDays} bookings={bookings} setBookings={setBookings} date={date} colors={colors} clients={clients} companyInfo={companyInfo} allCleaners={allCleaners} setView={setView} setDate={setDate} showStatus={showStatus} scheduledBookings={scheduledBookings} saveScheduledBookings={saveScheduledBookings} contracts={contracts} />}
-        {view === 'deployment' && <DeploymentView byCleaner={byCleaner} CLEANERS={allCleaners} date={date} setDate={loadDate} formatDate={formatDate} colors={colors} printPage={printPage} />}
-        {!isAdminMode && view === 'pending' && <PendingView allBookings={allBookingsWithDate} savedDays={savedDays} setSavedDays={setSavedDays} bookings={bookings} setBookings={setBookings} date={date} colors={colors} formatDateShort={formatDateShort} exportPendingExcel={exportPendingExcel} clientCredits={clientCredits} saveClientCredits={saveClientCredits} clients={clients} />}
-        {!isAdminMode && view === 'driver' && <DriverView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} cleanerHomes={cleanerHomes} saveCleanerHomes={saveCleanerHomes} officeAddress={officeAddress} saveOfficeAddress={saveOfficeAddress} CLEANER_COLORS={CLEANER_COLORS} CLEANERS={allCleaners} updateBooking={updateBooking} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} />}
-        {!isAdminMode && view === 'report' && <ReportView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} printPage={printPage} exportCSV={exportCSV} exportDailyReportExcel={exportDailyReportExcel} />}
+        {view === 'input' && <InputView bookings={bookings} bookingsWithCalc={bookingsWithCalc} updateBooking={updateBooking} addBooking={addBooking} removeBooking={removeBooking} clearDay={clearDay} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} activeCleaners={activeCleaners} allCleaners={allCleaners} clients={clients} saveClients={saveClients} setClientPickerFor={setClientPickerFor} setBookingPinFor={setBookingPinFor} contracts={contracts} generateFromContracts={generateFromContracts} exportEverythingExcel={exportEverythingExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
+        {view === 'deployment' && <DeploymentView byCleaner={byCleaner} CLEANERS={allCleaners} date={date} formatDate={formatDate} colors={colors} printPage={printPage} isAdminMode={isAdminMode} />}
+        {view === 'report' && <ReportView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} printPage={printPage} exportCSV={exportCSV} exportDailyReportExcel={exportDailyReportExcel} isAdminMode={isAdminMode} />}
         {view === 'clients' && <ClientsView clients={clients} saveClients={saveClients} colors={colors} allBookings={allBookingsWithDate} exportClientsExcel={exportClientsExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
-        {view === 'cleaners' && <CleanersView cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} CLEANERS={CLEANERS} PAYROLL_ROSTER={PAYROLL_ROSTER} colors={colors} savedDays={savedDays} bookings={bookings} date={date} isAdminMode={isAdminMode} />}
-        {!isAdminMode && view === 'staff-links' && <StaffLinksView allCleaners={allCleaners} cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} />}
-        {!isAdminMode && view === 'contracts' && <ContractsView contracts={contracts} saveContracts={saveContracts} clients={clients} colors={colors} CLEANERS={allCleaners} allCleaners={allCleaners} exportContractsExcel={exportContractsExcel} savedDays={savedDays} bookings={bookings} currentDate={date} />}
-        {!isAdminMode && view === 'earnings' && <EarningsView allBookings={allBookingsWithDate} CLEANERS={allCleaners} colors={colors} exportEarningsExcel={exportEarningsExcel} />}
-        {!isAdminMode && view === 'monthly' && <MonthlyView allBookings={allBookingsWithDate} CLEANERS={allCleaners} colors={colors} exportMonthlyExcel={exportMonthlyExcel} />}
-        {!isAdminMode && view === 'invoices' && <InvoicesView allBookings={allBookingsWithDate} clients={clients} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} currentDate={date} currentBookings={bookings} savedDays={savedDays} />}
-        {!isAdminMode && view === 'expenses' && <ExpensesView expenses={expenses} saveExpenses={saveExpenses} colors={colors} totalRevenue={totalRevenue} bookingsWithCalc={bookingsWithCalc} allBookings={allBookingsWithDate} payroll={payroll} savePayroll={savePayroll} PAYROLL_ROSTER={PAYROLL_ROSTER} cleanerProfiles={cleanerProfiles} />}
-        {!isAdminMode && view === 'payroll' && <PayrollView payroll={payroll} savePayroll={savePayroll} CLEANERS={allStaff} PAYROLL_ROSTER={PAYROLL_ROSTER} colors={colors} allBookings={allBookingsWithDate} cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} />}
-        {!isAdminMode && view === 'settings' && <SettingsView companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} cloudStatus={cloudStatus} lastSync={lastSync} bookings={bookings} savedDays={savedDays} clients={clients} contracts={contracts} cleanerHomes={cleanerHomes} officeAddress={officeAddress} expenses={expenses} setCloudStatus={setCloudStatus} setLastSync={setLastSync} smartSuggestionsOff={smartSuggestionsOff} toggleSmartSuggestionsOff={toggleSmartSuggestionsOff} />}
+        {view === 'cleaners' && <CleanersView cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} CLEANERS={CLEANERS} PAYROLL_ROSTER={PAYROLL_ROSTER} colors={colors} isAdminMode={isAdminMode} />}
+        {view === 'staff-links' && <StaffLinksView allCleaners={allCleaners} cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} isAdminMode={isAdminMode} />}
+        {view === 'contracts' && <ContractsView contracts={contracts} saveContracts={saveContracts} clients={clients} colors={colors} CLEANERS={CLEANERS} allCleaners={allCleaners} exportContractsExcel={exportContractsExcel} isAdminMode={isAdminMode} />}
+        {view === 'earnings' && <EarningsView allBookings={allBookingsWithDate} CLEANERS={allCleaners} colors={colors} exportEarningsExcel={exportEarningsExcel} isAdminMode={isAdminMode} />}
+        {view === 'pending' && <PendingView allBookings={allBookingsWithDate} savedDays={savedDays} setSavedDays={setSavedDays} bookings={bookings} setBookings={setBookings} date={date} colors={colors} formatDateShort={formatDateShort} exportPendingExcel={exportPendingExcel} clientCredits={clientCredits} saveClientCredits={saveClientCredits} isAdminMode={isAdminMode} />}
+        {view === 'monthly' && <MonthlyView allBookings={allBookingsWithDate} CLEANERS={allCleaners} colors={colors} exportMonthlyExcel={exportMonthlyExcel} isAdminMode={isAdminMode} />}
+        {view === 'driver' && <DriverView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} cleanerHomes={cleanerHomes} saveCleanerHomes={saveCleanerHomes} officeAddress={officeAddress} saveOfficeAddress={saveOfficeAddress} CLEANER_COLORS={CLEANER_COLORS} CLEANERS={allCleaners} updateBooking={updateBooking} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} isAdminMode={isAdminMode} />}
+        {view === 'invoices' && <InvoicesView allBookings={allBookingsWithDate} clients={clients} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} currentDate={date} currentBookings={bookings} savedDays={savedDays} isAdminMode={isAdminMode} />}
+        {view === 'expenses' && <ExpensesView expenses={expenses} saveExpenses={saveExpenses} colors={colors} totalRevenue={totalRevenue} bookingsWithCalc={bookingsWithCalc} allBookings={allBookingsWithDate} payroll={payroll} savePayroll={savePayroll} PAYROLL_ROSTER={PAYROLL_ROSTER} cleanerProfiles={cleanerProfiles} isAdminMode={isAdminMode} />}
+        {view === 'payroll' && <PayrollView payroll={payroll} savePayroll={savePayroll} CLEANERS={CLEANERS} PAYROLL_ROSTER={PAYROLL_ROSTER} colors={colors} allBookings={allBookingsWithDate} cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} isAdminMode={isAdminMode} />}
+        {view === 'settings' && <SettingsView companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} cloudStatus={cloudStatus} lastSync={lastSync} bookings={bookings} savedDays={savedDays} clients={clients} contracts={contracts} cleanerHomes={cleanerHomes} officeAddress={officeAddress} expenses={expenses} setCloudStatus={setCloudStatus} setLastSync={setLastSync} isAdminMode={isAdminMode} />}
       </div>
 
       {clientPickerFor && <ClientPickerModal clients={clients} onPick={(c) => applyClientToBooking(clientPickerFor, c)} onClose={() => setClientPickerFor(null)} colors={colors} />}
@@ -2734,46 +1618,10 @@ export default function CleaningApp() {
   );
 }
 
-function InputView({ bookings, setBookings, bookingsWithCalc, updateBooking, addBooking, removeBooking, clearDay, date, formatDate, colors, totalRevenue, totalHours, cashTotal, onlineTotal, activeCleaners, allCleaners, clients, saveClients, setClientPickerFor, setBookingPinFor, contracts, generateFromContracts, exportEverythingExcel, companyInfo, scheduledBookings, saveScheduledBookings, smartSuggestions, smartBuilderDismissed, setSmartBuilderDismissed, smartSuggestionsOff, isAdminMode, isDayReadOnlyForAdmin }) {
+function InputView({ bookings, bookingsWithCalc, updateBooking, addBooking, removeBooking, clearDay, date, formatDate, colors, totalRevenue, totalHours, cashTotal, onlineTotal, activeCleaners, allCleaners, clients, saveClients, setClientPickerFor, setBookingPinFor, contracts, generateFromContracts, exportEverythingExcel, companyInfo, isAdminMode }) {
   const dayOfWeek = new Date(date).getDay();
   const todayContracts = contracts.filter(c => c.active && c.daysOfWeek.includes(dayOfWeek));
   const [showFastBooking, setShowFastBooking] = useState(false);
-
-  // ===== DOUBLE-BOOKING DETECTION (live, as the user types) =====
-  // Group all bookings by cleaner and find any pair with overlapping intervals.
-  // ONLY applies to TODAY + FUTURE dates — past days render clean (historical
-  // overlaps are not errors, just history).
-  const bookingConflicts = React.useMemo(() => {
-    const today = new Date().toISOString().split('T')[0];
-    // Skip conflict detection entirely for past dates
-    if (date < today) {
-      return { conflictedIds: new Set(), pairsByCleaner: {}, total: 0 };
-    }
-    const byClnr = {};
-    bookings.forEach(b => {
-      if (!b.cleaner || !b.timing) return;
-      const parsed = parseTimingToMinutes(b.timing);
-      if (!parsed) return;
-      if (!byClnr[b.cleaner]) byClnr[b.cleaner] = [];
-      byClnr[b.cleaner].push({ booking: b, interval: parsed });
-    });
-    const conflictedIds = new Set();
-    const pairsByCleaner = {};
-    Object.entries(byClnr).forEach(([cleaner, arr]) => {
-      for (let i = 0; i < arr.length; i++) {
-        for (let k = i + 1; k < arr.length; k++) {
-          if (intervalsOverlap(arr[i].interval, arr[k].interval)) {
-            conflictedIds.add(arr[i].booking.id);
-            conflictedIds.add(arr[k].booking.id);
-            if (!pairsByCleaner[cleaner]) pairsByCleaner[cleaner] = [];
-            pairsByCleaner[cleaner].push({ a: arr[i].booking, b: arr[k].booking });
-          }
-        }
-      }
-    });
-    const total = Object.values(pairsByCleaner).reduce((s, a) => s + a.length, 0);
-    return { conflictedIds, pairsByCleaner, total };
-  }, [bookings, date]);
 
   // Build a WhatsApp confirmation message and open the WhatsApp chat with it pre-filled.
   // Handles UAE phone numbers: if the number doesn't start with +/00/971, prepend 971.
@@ -2813,54 +1661,19 @@ Thank you for choosing us!
         <button className="btn btn-primary" onClick={() => setShowFastBooking(true)} style={{ background: colors.gold, color: colors.ink, borderColor: colors.gold, fontWeight: 700 }} title="Search a client by mobile or name, then create a booking in seconds">
           ⚡ Fast Booking
         </button>
-        {!isAdminMode && <button className="btn btn-primary" onClick={exportEverythingExcel} title="Download a complete Excel file with all your data: today's report, all history, clients, contracts, earnings, and pending payments">
-          <FileSpreadsheet size={14} /> Export Everything to Excel
-        </button>}
+        {!isAdminMode && (
+          <button className="btn btn-primary" onClick={exportEverythingExcel} title="Download a complete Excel file with all your data: today's report, all history, clients, contracts, earnings, and pending payments">
+            <FileSpreadsheet size={14} /> Export Everything to Excel
+          </button>
+        )}
       </div>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px', marginBottom: '20px' }}>
-        {!isAdminMode && <StatCard icon={<DollarSign size={18} />} label="Revenue" value={`${totalRevenue.toFixed(0)} AED`} color={colors.accent} colors={colors} />}
+        <StatCard icon={<DollarSign size={18} />} label="Revenue" value={`${totalRevenue.toFixed(0)} AED`} color={colors.accent} colors={colors} />
         <StatCard icon={<Clock size={18} />} label="Hours" value={`${totalHours.toFixed(1)}`} color={colors.gold} colors={colors} />
         <StatCard icon={<Users size={18} />} label="Cleaners" value={`${activeCleaners}/${allCleaners.length}`} color={colors.rust} colors={colors} />
-        {!isAdminMode && <StatCard icon={<DollarSign size={18} />} label="Cash" value={`${cashTotal.toFixed(0)}`} color={colors.ink} colors={colors} />}
-        {!isAdminMode && <StatCard icon={<DollarSign size={18} />} label="Online" value={`${onlineTotal.toFixed(0)}`} color={colors.ink} colors={colors} />}
-        <StatCard icon={<AlertCircle size={18} />} label="Bookings" value={`${bookingsWithCalc.length}`} color={colors.accent} colors={colors} />
+        <StatCard icon={<DollarSign size={18} />} label="Cash" value={`${cashTotal.toFixed(0)}`} color={colors.ink} colors={colors} />
+        <StatCard icon={<DollarSign size={18} />} label="Online" value={`${onlineTotal.toFixed(0)}`} color={colors.ink} colors={colors} />
       </div>
-
-      {/* ===== DOUBLE-BOOKING WARNING ===== */}
-      {bookingConflicts.total > 0 && (
-        <div style={{
-          background: '#FEE2E2',
-          border: '2px solid #DC2626',
-          borderRadius: '10px',
-          padding: '14px 18px',
-          marginBottom: '16px',
-        }}>
-          <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '22px' }}>🚨</span>
-            <div style={{ flex: 1, minWidth: '220px' }}>
-              <div className="display-font" style={{ fontSize: '16px', fontWeight: 800, color: '#991B1B', marginBottom: '4px' }}>
-                Double booking — {bookingConflicts.total} conflict{bookingConflicts.total > 1 ? 's' : ''}
-              </div>
-              <div style={{ fontSize: '12px', color: '#7F1D1D', marginBottom: '8px' }}>
-                Same cleaner assigned to overlapping jobs. Change the cleaner or the time on one of them.
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                {Object.entries(bookingConflicts.pairsByCleaner).map(([cleaner, pairs]) => (
-                  <div key={cleaner} style={{ fontSize: '12px', color: '#7F1D1D' }}>
-                    <strong>{cleaner}:</strong>{' '}
-                    {pairs.map((p, i) => (
-                      <span key={i}>
-                        {i > 0 && ' · '}
-                        {p.a.clientName || '(unnamed)'} <span className="mono">{p.a.timing}</span> ↔ {p.b.clientName || '(unnamed)'} <span className="mono">{p.b.timing}</span>
-                      </span>
-                    ))}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
 
       {todayContracts.length > 0 && (
         <div style={{ background: colors.accentLight, border: `1.5px solid ${colors.accent}`, borderRadius: '10px', padding: '14px 18px', marginBottom: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '10px' }}>
@@ -2875,43 +1688,12 @@ Thank you for choosing us!
         </div>
       )}
 
-      {/* ============ SMART DAY BUILDER PANEL ============ */}
-      {/* Hidden entirely when the user turns off Smart Suggestions in Settings. */}
-      {!smartBuilderDismissed && !smartSuggestionsOff && (
-        <SmartDayBuilder
-          bookings={bookings}
-          setBookings={setBookings}
-          date={date}
-          formatDate={formatDate}
-          colors={colors}
-          clients={clients}
-          allCleaners={allCleaners}
-          contracts={contracts}
-          scheduledBookings={scheduledBookings}
-          saveScheduledBookings={saveScheduledBookings}
-          smartSuggestions={smartSuggestions}
-          onDismiss={() => setSmartBuilderDismissed(true)}
-          companyInfo={companyInfo}
-        />
-      )}
-
-      {/* ============ BOOK LATER BUTTON (always visible on Bookings tab) ============ */}
-      <BookLaterLauncher
-        clients={clients}
-        allCleaners={allCleaners}
-        colors={colors}
-        scheduledBookings={scheduledBookings}
-        saveScheduledBookings={saveScheduledBookings}
-      />
-
       <div style={{ background: colors.paper, borderRadius: '12px', border: `1px solid ${colors.border}`, overflow: 'hidden' }}>
         <div style={{ padding: '16px 20px', borderBottom: `1px solid ${colors.border}`, display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
           <h3 className="display-font" style={{ margin: 0, fontSize: '20px', fontWeight: 700 }}>Bookings · {formatDate(date)}</h3>
           <div style={{ display: 'flex', gap: '8px' }}>
-            {!isDayReadOnlyForAdmin && <>
-              {!isAdminMode && <button className="btn btn-danger btn-sm" onClick={clearDay}><RotateCcw size={14} /> Clear</button>}
-              <button className="btn btn-primary btn-sm" onClick={addBooking}><Plus size={14} /> Add Booking</button>
-            </>}
+            <button className="btn btn-danger btn-sm" onClick={clearDay}><RotateCcw size={14} /> Clear</button>
+            <button className="btn btn-primary btn-sm" onClick={addBooking}><Plus size={14} /> Add Booking</button>
           </div>
         </div>
         <div style={{ overflowX: 'auto' }}>
@@ -2926,14 +1708,9 @@ Thank you for choosing us!
               {bookings.map(b => {
                 const hours = parseHours(b.timing);
                 const total = hours * parseFloat(b.pricePerHour || 0);
-                const hasConflict = bookingConflicts.conflictedIds.has(b.id);
                 return (
-                  <tr key={b.id} style={{
-                    borderTop: `1px solid ${colors.border}`,
-                    background: hasConflict ? '#FEF2F2' : 'transparent',
-                    boxShadow: hasConflict ? 'inset 4px 0 0 #DC2626' : 'none',
-                  }} title={hasConflict ? `⚠️ Double booking — ${b.cleaner} is already assigned to another overlapping job` : undefined}>
-                    <Td><select className="select" value={b.cleaner} onChange={e => updateBooking(b.id, 'cleaner', e.target.value)} style={{ borderColor: hasConflict ? '#DC2626' : undefined }}>
+                  <tr key={b.id} style={{ borderTop: `1px solid ${colors.border}` }}>
+                    <Td><select className="select" value={b.cleaner} onChange={e => updateBooking(b.id, 'cleaner', e.target.value)}>
                       {/* Include the current cleaner even if not in allCleaners (e.g. history for a removed staff) */}
                       {b.cleaner && !allCleaners.includes(b.cleaner) && <option key={b.cleaner}>{b.cleaner}</option>}
                       {allCleaners.map(c => <option key={c}>{c}</option>)}
@@ -2982,11 +1759,8 @@ Thank you for choosing us!
                               if (parsed.lat && parsed.lng) {
                                 updateBooking(b.id, 'lat', parsed.lat);
                                 updateBooking(b.id, 'lng', parsed.lng);
-                                alert(`✓ Pinned at ${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}`);
                               } else if (parsed.isShortLink) {
-                                alert('⚠️ Short Google Maps link saved — but exact GPS coords couldn\'t be extracted.\n\nTIP: For precise pinning, open the link in Google Maps → long-press the pin → copy the coordinates → paste again.');
-                              } else {
-                                alert('No GPS coordinates found in clipboard.\n\nMake sure you copied a Google Maps URL that contains the coordinates.');
+                                alert('Short Google Maps link saved — but exact GPS coords couldn\'t be extracted.\n\nTIP: For precise pinning, open the link in Google Maps → long-press the pin → copy the coordinates → paste again.');
                               }
                             } catch (err) {
                               alert('Could not read clipboard. Browser may be blocking it — try copying the text and pasting manually in the location field.');
@@ -3030,11 +1804,7 @@ Thank you for choosing us!
                         >
                           <MessageCircle size={14} />
                         </button>
-                        {/* Trash button: visible whenever the day is editable.
-                            Admin CAN delete bookings on today/future dates — this lets
-                            them correct typos while entering. Still hidden on past dates
-                            where isDayReadOnlyForAdmin is true. */}
-                        {!isDayReadOnlyForAdmin && <button className="btn btn-danger btn-sm" onClick={() => removeBooking(b.id)} style={{ padding: '6px 8px' }}><Trash2 size={14} /></button>}
+                        <button className="btn btn-danger btn-sm" onClick={() => removeBooking(b.id)} style={{ padding: '6px 8px' }}><Trash2 size={14} /></button>
                       </div>
                     </Td>
                   </tr>
@@ -3235,7 +2005,7 @@ function FastBookingModal({ clients, saveClients, allCleaners, addBooking, booki
               <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600, marginBottom: '6px' }}>Phone number</div>
               <input type="tel" value={newClient.phone} onChange={e => setNewClient({ ...newClient, phone: e.target.value })} placeholder="e.g. 050 123 4567" style={{ width: '100%', padding: '10px', border: `1px solid ${colors.border}`, borderRadius: '8px', fontSize: '14px' }} />
             </label>
-            <label style={{ display: 'block', marginBottom: '10px' }}>
+            <label style={{ display: 'block', marginBottom: '18px' }}>
               <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600, marginBottom: '6px' }}>Address / Location</div>
               <input
                 type="text"
@@ -3254,28 +2024,6 @@ function FastBookingModal({ clients, saveClients, allCleaners, addBooking, booki
                 style={{ width: '100%', padding: '10px', border: `1px solid ${colors.border}`, borderRadius: '8px', fontSize: '14px' }}
               />
             </label>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  const text = await navigator.clipboard.readText();
-                  if (!text) { alert('Clipboard is empty.\n\n1. Open Google Maps\n2. Share → Copy link\n3. Click this button again'); return; }
-                  const parsed = parseLocationInput(text);
-                  if (parsed.lat && parsed.lng) {
-                    setNewClient({ ...newClient, location: parsed.address || newClient.location, lat: parsed.lat, lng: parsed.lng });
-                    alert(`✓ Pinned at ${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}`);
-                  } else if (parsed.isShortLink) {
-                    alert('⚠️ Short Google Maps link saved as address — GPS point not extracted.\n\nTO GET EXACT PIN:\n1. Open the link in Google Maps\n2. Long-press the pin → tap coordinates\n3. Come back and click again');
-                    setNewClient({ ...newClient, location: text });
-                  } else {
-                    alert('No GPS coordinates found in clipboard.');
-                  }
-                } catch (err) { alert('Could not read clipboard.'); }
-              }}
-              style={{ width: '100%', padding: '10px 14px', background: '#25D366', color: 'white', border: 'none', borderRadius: '8px', fontSize: '13px', fontWeight: 700, cursor: 'pointer', marginBottom: '18px' }}
-            >
-              📱 Paste Google Maps link from clipboard
-            </button>
             <div style={{ display: 'flex', gap: '8px', justifyContent: 'space-between' }}>
               <button onClick={() => setStep('search')} style={{ padding: '10px 18px', border: `1px solid ${colors.border}`, background: 'white', borderRadius: '8px', fontSize: '13px', fontWeight: 600, cursor: 'pointer' }}>← Back</button>
               <button onClick={saveNewClientAndContinue} className="btn btn-primary" style={{ padding: '10px 22px', fontSize: '13px' }}>Continue → Booking Details</button>
@@ -3378,7 +2126,7 @@ function ClientsView({ clients, saveClients, colors, allBookings, exportClientsE
             <input className="input" placeholder="Search..." value={search} onChange={e => setSearch(e.target.value)} style={{ paddingLeft: '32px', width: '200px' }} />
           </div>
           {clients.length > 0 && !isAdminMode && <button className="btn" onClick={exportClientsExcel}><FileSpreadsheet size={14} /> Excel</button>}
-          {!isAdminMode && <button className="btn btn-primary" onClick={startNew}><Plus size={14} /> New Client</button>}
+          <button className="btn btn-primary" onClick={startNew}><Plus size={14} /> New Client</button>
         </div>
       </div>
 
@@ -3404,8 +2152,8 @@ function ClientsView({ clients, saveClients, colors, allBookings, exportClientsE
                       <MessageCircle size={12} />
                     </button>
                   )}
-                  {!isAdminMode && <button className="btn btn-sm" onClick={() => startEdit(c)} style={{ padding: '4px 8px' }}><Edit2 size={12} /></button>}
-                  {!isAdminMode && <button className="btn btn-danger btn-sm" onClick={() => remove(c.id)} style={{ padding: '4px 8px' }}><Trash2 size={12} /></button>}
+                  <button className="btn btn-sm" onClick={() => startEdit(c)} style={{ padding: '4px 8px' }}><Edit2 size={12} /></button>
+                  <button className="btn btn-danger btn-sm" onClick={() => remove(c.id)} style={{ padding: '4px 8px' }}><Trash2 size={12} /></button>
                 </div>
               </div>
               {c.phone && <div style={{ fontSize: '13px', display: 'flex', alignItems: 'center', gap: '6px' }}><Phone size={12} /> <span className="mono">{c.phone}</span></div>}
@@ -3445,61 +2193,13 @@ function ClientsView({ clients, saveClients, colors, allBookings, exportClientsE
               <Field label="Name *"><input className="input" value={editing.name} onChange={e => setEditing({ ...editing, name: e.target.value })} /></Field>
               <Field label="Phone"><input className="input" value={editing.phone} onChange={e => setEditing({ ...editing, phone: e.target.value })} placeholder="+971 50 ..." /></Field>
               <Field label="Address">
-                <textarea
-                  className="input"
-                  value={editing.address}
-                  onChange={e => setEditing({ ...editing, address: e.target.value })}
-                  onPaste={e => {
-                    // Smart paste: if the pasted text is a Google Maps link or coords,
-                    // extract lat/lng and auto-pin the location.
-                    const pasted = e.clipboardData?.getData('text') || '';
-                    if (!pasted) return;
-                    const parsed = parseLocationInput(pasted);
-                    if (parsed.lat && parsed.lng) {
-                      e.preventDefault();
-                      setEditing({ ...editing, address: parsed.address, lat: parsed.lat, lng: parsed.lng });
-                    }
-                  }}
-                  placeholder="Apt 101, Building Name, Area, Abu Dhabi  (or paste Google Maps link to auto-pin)"
-                  rows="2"
-                  style={{ resize: 'vertical' }}
-                />
+                <textarea className="input" value={editing.address} onChange={e => setEditing({ ...editing, address: e.target.value })} placeholder="Apt 101, Building Name, Area, Abu Dhabi" rows="2" style={{ resize: 'vertical' }} />
               </Field>
               <Field label="Pin Location on Map">
-                <div style={{ display: 'flex', gap: '6px', flexDirection: 'column' }}>
-                  <button type="button" className="btn" onClick={() => setShowPinPicker(true)} style={{ background: editing.lat ? colors.accentLight : 'white', borderColor: editing.lat ? colors.accent : colors.border, justifyContent: 'flex-start', width: '100%' }}>
-                    <MapPin size={14} style={{ color: editing.lat ? colors.accent : colors.ink + '99' }} />
-                    {editing.lat ? `📍 Pinned at ${editing.lat.toFixed(5)}, ${editing.lng.toFixed(5)}` : 'Click to pin location on map'}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    style={{ background: '#25D366', borderColor: '#25D366', color: 'white', fontWeight: 600, width: '100%' }}
-                    onClick={async () => {
-                      try {
-                        const text = await navigator.clipboard.readText();
-                        if (!text) {
-                          alert('Clipboard is empty.\n\nHow to copy a Google Maps link:\n1. Open Google Maps\n2. Find the client location\n3. Click Share → Copy link\n4. Come back here and click this button again');
-                          return;
-                        }
-                        const parsed = parseLocationInput(text);
-                        if (parsed.lat && parsed.lng) {
-                          setEditing({ ...editing, address: parsed.address || editing.address, lat: parsed.lat, lng: parsed.lng });
-                          alert(`✓ Pinned at ${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}`);
-                        } else if (parsed.isShortLink) {
-                          alert('⚠️ Short Google Maps link (maps.app.goo.gl) saved as address, but the exact GPS point could not be extracted.\n\nTO GET THE EXACT PIN:\n1. Open the link in Google Maps\n2. Long-press on the pin → the coordinates appear\n3. Tap the coordinates to copy them\n4. Come back and click this button again');
-                          setEditing({ ...editing, address: text });
-                        } else {
-                          alert('No GPS coordinates found in the clipboard.\n\nMake sure you copied:\n• A Google Maps URL with /@lat,lng/\n• OR plain coordinates like "24.4539, 54.3773"');
-                        }
-                      } catch (err) {
-                        alert('Could not read clipboard. Try pasting directly into the Address field above instead.');
-                      }
-                    }}
-                  >
-                    📱 Paste Google Maps link from clipboard
-                  </button>
-                </div>
+                <button type="button" className="btn" onClick={() => setShowPinPicker(true)} style={{ background: editing.lat ? colors.accentLight : 'white', borderColor: editing.lat ? colors.accent : colors.border, justifyContent: 'flex-start', width: '100%' }}>
+                  <MapPin size={14} style={{ color: editing.lat ? colors.accent : colors.ink + '99' }} />
+                  {editing.lat ? `📍 Pinned at ${editing.lat.toFixed(5)}, ${editing.lng.toFixed(5)}` : 'Click to pin location on map'}
+                </button>
                 {editing.lat && (
                   <div style={{ display: 'flex', gap: '6px', marginTop: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
                     <a href={`https://www.google.com/maps/?q=${editing.lat},${editing.lng}`} target="_blank" rel="noreferrer" style={{ fontSize: '11px', color: colors.accent, fontWeight: 600 }}>
@@ -3579,22 +2279,44 @@ function ClientPickerModal({ clients, onPick, onClose, colors }) {
   );
 }
 
-function ContractsView({ contracts, saveContracts, clients, colors, CLEANERS, allCleaners, exportContractsExcel, savedDays, bookings, currentDate }) {
+function ContractsView({ contracts, saveContracts, clients, colors, CLEANERS, allCleaners, exportContractsExcel, isAdminMode }) {
   const [editing, setEditing] = useState(null);
-
-  // Conflict detection state — set when a conflict is found during save/check
-  const [conflictModal, setConflictModal] = React.useState(null);
-  const [previewExpanded, setPreviewExpanded] = React.useState(false);
-  const [cleanerScheduleModal, setCleanerScheduleModal] = React.useState(null);
 
   const startNew = () => {
     if (clients.length === 0) return alert('Add at least one client first in the Clients tab');
     setEditing(emptyContract());
   };
-  // Normalize older contracts on edit so the form sees `cleaners[]` + `frequency`
+  // Normalize older single-cleaner contracts on open so the editor always sees a `cleaners` array
   const startEdit = (c) => setEditing({ ...normalizeContract(c) });
 
-  // Toggle a cleaner in the editing contract's cleaners[] array
+  const save = () => {
+    if (!editing.clientId) return alert('Pick a client');
+    if (editing.daysOfWeek.length === 0) return alert('Pick at least one day');
+    if (!editing.timing) return alert('Add timing');
+    // Must have at least one cleaner selected
+    const cleaners = Array.isArray(editing.cleaners) && editing.cleaners.length > 0
+      ? editing.cleaners
+      : [editing.cleaner || 'Leah'];
+    const client = clients.find(c => c.id === editing.clientId);
+    // Keep legacy `cleaner` field synced to the first entry so other screens that still
+    // read .cleaner (daily report, excel export, fallbacks) continue to work.
+    const final = {
+      ...editing,
+      clientName: client.name,
+      cleaners,
+      cleaner: cleaners[0],
+    };
+    const exists = contracts.find(c => c.id === editing.id);
+    saveContracts(exists ? contracts.map(c => c.id === editing.id ? final : c) : [...contracts, final]);
+    setEditing(null);
+  };
+
+  const toggleDay = (dayIdx) => {
+    const has = editing.daysOfWeek.includes(dayIdx);
+    setEditing({ ...editing, daysOfWeek: has ? editing.daysOfWeek.filter(d => d !== dayIdx) : [...editing.daysOfWeek, dayIdx].sort() });
+  };
+
+  // Toggle a cleaner on/off in the editing contract. Won't let you remove the last one.
   const toggleCleaner = (name) => {
     const current = Array.isArray(editing.cleaners) ? editing.cleaners : [editing.cleaner].filter(Boolean);
     const has = current.includes(name);
@@ -3609,92 +2331,6 @@ function ContractsView({ contracts, saveContracts, clients, colors, CLEANERS, al
     }
   };
 
-  // Build an array of { date, status: 'ok'|'conflict'|'skipped', conflict: {...} } for preview
-  // Also used for the actual save-time conflict check.
-  const buildAvailabilityReport = (contract) => {
-    if (!contract || !contract.daysOfWeek || contract.daysOfWeek.length === 0) return [];
-    const cleaners = Array.isArray(contract.cleaners) && contract.cleaners.length > 0
-      ? contract.cleaners
-      : [contract.cleaner].filter(Boolean);
-    const dates = previewContractDates(contract, 8);
-    const report = [];
-    dates.forEach(dateStr => {
-      // Check each assigned cleaner independently
-      cleaners.forEach(cleanerName => {
-        const check = checkCleanerAvailability(cleanerName, dateStr, contract.timing, savedDays, bookings, currentDate);
-        report.push({
-          date: dateStr,
-          cleaner: cleanerName,
-          available: check.available,
-          conflict: check.conflict,
-        });
-      });
-    });
-    return report;
-  };
-
-  // Core save with conflict detection
-  const save = () => {
-    if (!editing.clientId) return alert('Pick a client');
-    if (editing.daysOfWeek.length === 0) return alert('Pick at least one day');
-    if (!editing.timing) return alert('Add timing');
-    if (!parseTimingToMinutes(editing.timing)) return alert('Timing format invalid. Use "8-10" or "8:30-10:30"');
-    const cleaners = Array.isArray(editing.cleaners) && editing.cleaners.length > 0
-      ? editing.cleaners
-      : [editing.cleaner || 'Leah'];
-
-    // Check availability for every assigned cleaner on every scheduled date
-    const normalized = { ...editing, cleaners, cleaner: cleaners[0] };
-    const report = buildAvailabilityReport(normalized);
-    const conflicts = report.filter(r => !r.available);
-    if (conflicts.length > 0) {
-      // Show conflict modal — user must resolve or override before saving
-      setConflictModal({ contract: normalized, report, conflicts });
-      return;
-    }
-    // No conflicts — save straight through
-    commitSave(normalized);
-  };
-
-  // Actually commit the contract to storage (after conflict resolution or clean save)
-  const commitSave = (contractToSave) => {
-    const client = clients.find(c => c.id === contractToSave.clientId);
-    const final = {
-      ...contractToSave,
-      clientName: client.name,
-      cleaner: (contractToSave.cleaners && contractToSave.cleaners[0]) || contractToSave.cleaner || 'Leah',
-    };
-    const exists = contracts.find(c => c.id === contractToSave.id);
-    saveContracts(exists ? contracts.map(c => c.id === contractToSave.id ? final : c) : [...contracts, final]);
-    setEditing(null);
-    setConflictModal(null);
-    setPreviewExpanded(false);
-  };
-
-  // "Check Availability" button handler — runs the check and shows result inline
-  const runAvailabilityCheck = () => {
-    if (!editing.clientId) return alert('Pick a client first');
-    if (editing.daysOfWeek.length === 0) return alert('Pick at least one day first');
-    if (!editing.timing) return alert('Add timing first');
-    if (!parseTimingToMinutes(editing.timing)) return alert('Timing format invalid');
-    const cleaners = Array.isArray(editing.cleaners) && editing.cleaners.length > 0
-      ? editing.cleaners : [editing.cleaner || 'Leah'];
-    const normalized = { ...editing, cleaners };
-    const report = buildAvailabilityReport(normalized);
-    const conflicts = report.filter(r => !r.available);
-    if (conflicts.length === 0) {
-      alert(`✅ READY\n\n${cleaners.join(' + ')}\n${normalized.timing}\n\nChecked next ${Math.round(report.length / cleaners.length)} occurrences — no conflicts found.`);
-    } else {
-      setConflictModal({ contract: normalized, report, conflicts });
-    }
-    setPreviewExpanded(true);
-  };
-
-  const toggleDay = (dayIdx) => {
-    const has = editing.daysOfWeek.includes(dayIdx);
-    setEditing({ ...editing, daysOfWeek: has ? editing.daysOfWeek.filter(d => d !== dayIdx) : [...editing.daysOfWeek, dayIdx].sort() });
-  };
-
   const toggleActive = (id) => saveContracts(contracts.map(c => c.id === id ? { ...c, active: !c.active } : c));
   const remove = (id) => { if (confirm('Delete this contract?')) saveContracts(contracts.filter(c => c.id !== id)); };
 
@@ -3706,7 +2342,7 @@ function ContractsView({ contracts, saveContracts, clients, colors, CLEANERS, al
           <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>Recurring weekly jobs · auto-fill the schedule on the right day</p>
         </div>
         <div style={{ display: 'flex', gap: '8px' }}>
-          {contracts.length > 0 && <button className="btn" onClick={exportContractsExcel}><FileSpreadsheet size={14} /> Excel</button>}
+          {contracts.length > 0 && !isAdminMode && <button className="btn" onClick={exportContractsExcel}><FileSpreadsheet size={14} /> Excel</button>}
           <button className="btn btn-primary" onClick={startNew}><Plus size={14} /> New Contract</button>
         </div>
       </div>
@@ -3721,80 +2357,96 @@ function ContractsView({ contracts, saveContracts, clients, colors, CLEANERS, al
       )}
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
-        {contracts.map(c => {
-          const n = normalizeContract(c);
-          const cleanerList = Array.isArray(n.cleaners) && n.cleaners.length > 0 ? n.cleaners : [n.cleaner].filter(Boolean);
-          const isTeam = cleanerList.length > 1;
-          const isBiweekly = n.frequency === 'biweekly';
-          return (
-            <div key={c.id} style={{ background: 'white', border: `1px solid ${colors.border}`, borderRadius: '10px', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap', opacity: c.active ? 1 : 0.55 }}>
-              <div style={{ flex: 1, minWidth: '240px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '6px', flexWrap: 'wrap' }}>
-                  <div className="display-font" style={{ fontSize: '17px', fontWeight: 700 }}>{c.clientName}</div>
-                  {isTeam && <span className="badge" style={{ background: '#DBEAFE', color: '#1E40AF', fontSize: '10px', fontWeight: 700, padding: '2px 7px', borderRadius: '4px' }}>TEAM OF {cleanerList.length}</span>}
-                  <span className="badge" style={{
-                    background: isBiweekly ? '#FEF3C7' : (colors.accentLight || '#F0F8F4'),
-                    color: isBiweekly ? '#92400E' : (colors.accent || '#16a34a'),
-                    fontSize: '10px', fontWeight: 700, padding: '2px 7px', borderRadius: '4px'
-                  }}>{isBiweekly ? 'BIWEEKLY' : 'WEEKLY'}</span>
-                  {!c.active && <span className="badge" style={{ background: '#FEE2E2', color: colors.rust, fontSize: '10px', fontWeight: 700, padding: '2px 7px', borderRadius: '4px' }}>PAUSED</span>}
-                </div>
-                <div style={{ fontSize: '12px', color: colors.ink + 'AA', display: 'flex', flexWrap: 'wrap', gap: '12px', alignItems: 'center' }}>
-                  <span><strong>{cleanerList.join(' + ')}</strong></span>
-                  <span className="mono">{c.timing}</span>
-                  <span>{(c.daysOfWeek || []).map(d => DAYS[d]).join(', ')}</span>
-                  <span style={{ color: colors.accent, fontWeight: 600 }}>{c.pricePerHour} AED/hr</span>
-                  {c.withMaterials && <span style={{ color: colors.accent }}>w/ materials</span>}
-                  <span>{c.paymentType}</span>
-                  {n.startDate && <span style={{ color: colors.ink + '77' }}>since {n.startDate}</span>}
-                </div>
+        {contracts.map(c => (
+          <div key={c.id} style={{ background: 'white', border: `1px solid ${colors.border}`, borderRadius: '10px', padding: '16px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', flexWrap: 'wrap', opacity: c.active ? 1 : 0.55 }}>
+            <div style={{ flex: 1, minWidth: '240px' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '6px' }}>
+                <div className="display-font" style={{ fontSize: '17px', fontWeight: 700 }}>{c.clientName}</div>
+                {!c.active && <span className="badge" style={{ background: '#FEE2E2', color: colors.rust }}>PAUSED</span>}
               </div>
-              <div style={{ display: 'flex', gap: '6px' }}>
-                <button className="btn btn-sm" onClick={() => toggleActive(c.id)}>{c.active ? 'Pause' : 'Resume'}</button>
-                <button className="btn btn-sm" onClick={() => startEdit(c)}><Edit2 size={12} /></button>
-                <button className="btn btn-danger btn-sm" onClick={() => remove(c.id)} style={{ padding: '6px 8px' }}><Trash2 size={12} /></button>
+              <div style={{ fontSize: '12px', color: colors.ink + 'AA', display: 'flex', flexWrap: 'wrap', gap: '12px' }}>
+                {/* Show all assigned cleaners; add TEAM badge when more than one */}
+                {(() => {
+                  const list = Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [c.cleaner].filter(Boolean);
+                  return (
+                    <span>
+                      <strong>{list.join(' + ')}</strong>
+                      {list.length > 1 && (
+                        <span style={{ marginLeft: '6px', fontSize: '10px', padding: '2px 7px', background: colors.accent, color: 'white', borderRadius: '10px', fontWeight: 700, letterSpacing: '0.05em' }}>
+                          TEAM OF {list.length}
+                        </span>
+                      )}
+                    </span>
+                  );
+                })()}
+                <span className="mono">{c.timing}</span>
+                <span>{c.daysOfWeek.map(d => DAYS[d]).join(', ')}</span>
+                <span style={{ color: colors.accent, fontWeight: 600 }}>{c.pricePerHour} AED/hr</span>
+                {c.withMaterials && <span style={{ color: colors.accent }}>w/ materials</span>}
+                <span>{c.paymentType}</span>
               </div>
             </div>
-          );
-        })}
+            <div style={{ display: 'flex', gap: '6px' }}>
+              <button className="btn btn-sm" onClick={() => toggleActive(c.id)}>{c.active ? 'Pause' : 'Resume'}</button>
+              <button className="btn btn-sm" onClick={() => startEdit(c)}><Edit2 size={12} /></button>
+              <button className="btn btn-danger btn-sm" onClick={() => remove(c.id)} style={{ padding: '6px 8px' }}><Trash2 size={12} /></button>
+            </div>
+          </div>
+        ))}
       </div>
 
       {editing && (
         <div className="modal-overlay" onClick={() => setEditing(null)}>
-          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '680px' }}>
+          <div className="modal" onClick={e => e.stopPropagation()}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
               <h3 className="display-font" style={{ margin: 0, fontSize: '22px', fontWeight: 700 }}>{contracts.find(c => c.id === editing.id) ? 'Edit Contract' : 'New Contract'}</h3>
               <button className="btn btn-sm" onClick={() => setEditing(null)} style={{ padding: '6px' }}><X size={14} /></button>
             </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '14px' }}>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
               <Field label="Client *">
                 <select className="select" value={editing.clientId || ''} onChange={e => setEditing({ ...editing, clientId: e.target.value })}>
                   <option value="">— Pick a client —</option>
                   {clients.map(c => <option key={c.id} value={c.id}>{c.name} · {c.address}</option>)}
                 </select>
               </Field>
-
-              {/* MULTI-CLEANER CHIPS */}
+              {/* Multi-cleaner picker: tap chips to toggle each cleaner on/off.
+                  For jobs where you send a TEAM of 2+ cleaners (big villas, deep cleans).
+                  Auto-fill will create one booking per cleaner so payroll/deployment track each separately. */}
               <Field label={`Assigned Cleaner${(editing.cleaners || []).length > 1 ? 's' : ''} * — tap to add or remove`}>
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px', padding: '4px 0' }}>
                   {(() => {
                     const roster = allCleaners || CLEANERS || [];
                     const list = Array.isArray(editing.cleaners) && editing.cleaners.length > 0
-                      ? editing.cleaners : [editing.cleaner].filter(Boolean);
+                      ? editing.cleaners
+                      : [editing.cleaner].filter(Boolean);
+                    // Also include any already-picked cleaner who isn't in the active roster
+                    // (preserves legacy data — same safety as the old <option> fallback)
                     const extras = list.filter(n => !roster.includes(n));
-                    return [...roster, ...extras].map(name => {
+                    const chips = [...roster, ...extras];
+                    return chips.map(name => {
                       const picked = list.includes(name);
                       return (
-                        <button key={name} type="button" onClick={() => toggleCleaner(name)}
+                        <button
+                          key={name}
+                          type="button"
+                          onClick={() => toggleCleaner(name)}
                           style={{
-                            padding: '7px 14px', borderRadius: '20px',
+                            padding: '7px 14px',
+                            borderRadius: '20px',
                             border: `1.5px solid ${picked ? colors.accent : colors.border}`,
                             background: picked ? colors.accent : 'white',
                             color: picked ? 'white' : colors.ink,
-                            fontSize: '13px', fontWeight: 600, cursor: 'pointer', fontFamily: 'inherit',
-                            display: 'inline-flex', alignItems: 'center', gap: '5px',
-                          }}>
-                          {picked && <span style={{ fontSize: '11px' }}>✓</span>}{name}
+                            fontSize: '13px',
+                            fontWeight: 600,
+                            cursor: 'pointer',
+                            fontFamily: 'inherit',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '5px',
+                          }}
+                        >
+                          {picked && <span style={{ fontSize: '11px' }}>✓</span>}
+                          {name}
                         </button>
                       );
                     });
@@ -3802,30 +2454,15 @@ function ContractsView({ contracts, saveContracts, clients, colors, CLEANERS, al
                 </div>
                 {(editing.cleaners || []).length > 1 && (
                   <div style={{ fontSize: '11px', color: colors.ink + '99', marginTop: '8px', padding: '6px 10px', background: (colors.accentLight || '#F0F8F4'), borderRadius: '6px' }}>
-                    💡 This team contract creates <strong>{editing.cleaners.length} separate bookings</strong> each run — one per cleaner. All at same time &amp; client. Each cleaner's availability is checked independently.
+                    💡 This contract will create <strong>{editing.cleaners.length} separate bookings</strong> each time it runs — one per cleaner. All at the same time, same client, same price per cleaner.
                   </div>
                 )}
               </Field>
-
-              {/* FREQUENCY (NEW) */}
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
-                <Field label="Frequency *">
-                  <select className="select" value={editing.frequency || 'weekly'} onChange={e => setEditing({ ...editing, frequency: e.target.value })}>
-                    <option value="weekly">Weekly (every week)</option>
-                    <option value="biweekly">Biweekly (every 2 weeks)</option>
-                  </select>
-                </Field>
-                <Field label={editing.frequency === 'biweekly' ? 'Anchor date * (biweekly starts from this week)' : 'Start date'}>
-                  <input className="input" type="date" value={editing.startDate || ''} onChange={e => setEditing({ ...editing, startDate: e.target.value })} />
-                </Field>
-              </div>
-
               <Field label="Days of week *">
                 <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
                   {DAYS.map((d, i) => <button key={i} type="button" className={`day-pill ${editing.daysOfWeek.includes(i) ? 'active' : ''}`} onClick={() => toggleDay(i)}>{d}</button>)}
                 </div>
               </Field>
-
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
                 <Field label="Timing *"><input className="input" placeholder="8:00-10:00" value={editing.timing} onChange={e => setEditing({ ...editing, timing: e.target.value })} /></Field>
                 <Field label="Rate/hr"><input className="input" type="number" value={editing.pricePerHour} onChange={e => setEditing({ ...editing, pricePerHour: parseFloat(e.target.value) || 0 })} /></Field>
@@ -3834,148 +2471,19 @@ function ContractsView({ contracts, saveContracts, clients, colors, CLEANERS, al
                 <Field label="Payment Type"><select className="select" value={editing.paymentType} onChange={e => setEditing({ ...editing, paymentType: e.target.value })}>{PAYMENT_TYPES.map(p => <option key={p}>{p}</option>)}</select></Field>
                 <Field label="Materials"><label style={{ display: 'flex', alignItems: 'center', gap: '8px', padding: '8px 0', fontSize: '13px' }}><input type="checkbox" checked={editing.withMaterials} onChange={e => setEditing({ ...editing, withMaterials: e.target.checked })} style={{ transform: 'scale(1.2)' }} />With materials</label></Field>
               </div>
-
-              {/* BOOKING PREVIEW — next 6 occurrences with availability status */}
-              {editing.clientId && editing.daysOfWeek.length > 0 && editing.timing && (
-                <div style={{ border: `1.5px solid ${colors.border}`, borderRadius: '10px', background: colors.soft, padding: '10px 14px' }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }} onClick={() => setPreviewExpanded(!previewExpanded)}>
-                    <div style={{ fontSize: '12px', fontWeight: 700, color: colors.ink + 'CC' }}>
-                      📅 Next bookings preview ({editing.frequency === 'biweekly' ? 'biweekly' : 'weekly'})
-                    </div>
-                    <div style={{ fontSize: '12px', color: colors.accent }}>{previewExpanded ? '▲ hide' : '▼ show'}</div>
-                  </div>
-                  {previewExpanded && (() => {
-                    const cleaners = Array.isArray(editing.cleaners) && editing.cleaners.length > 0 ? editing.cleaners : [editing.cleaner].filter(Boolean);
-                    const dates = previewContractDates({ ...editing, cleaners }, 6);
-                    if (dates.length === 0) return <div style={{ fontSize: '12px', color: colors.ink + '77', marginTop: '8px' }}>No upcoming dates. Pick days of week + start date.</div>;
-                    return (
-                      <div style={{ marginTop: '10px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        {dates.map(dateStr => {
-                          const d = new Date(dateStr + 'T12:00:00');
-                          const label = d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
-                          // Check conflicts across all cleaners
-                          const checks = cleaners.map(cl => ({
-                            cleaner: cl,
-                            ...checkCleanerAvailability(cl, dateStr, editing.timing, savedDays, bookings, currentDate)
-                          }));
-                          const anyConflict = checks.some(c => !c.available);
-                          return (
-                            <div key={dateStr} style={{ fontSize: '12px', display: 'flex', gap: '10px', padding: '6px 10px', background: 'white', borderRadius: '6px', border: `1px solid ${colors.border}` }}>
-                              <span className="mono" style={{ fontWeight: 700, minWidth: '100px' }}>{label}</span>
-                              <span>{editing.timing}</span>
-                              <span style={{ flex: 1, color: colors.ink + '99' }}>{cleaners.join(' + ')}</span>
-                              {anyConflict ? (
-                                <span style={{ color: colors.rust, fontWeight: 700 }}>❌ CONFLICT</span>
-                              ) : (
-                                <span style={{ color: colors.accent, fontWeight: 700 }}>✅ OK</span>
-                              )}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    );
-                  })()}
-                </div>
-              )}
             </div>
-            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '20px', flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '20px' }}>
               <button className="btn" onClick={() => setEditing(null)}>Cancel</button>
-              <button className="btn" onClick={runAvailabilityCheck} style={{ borderColor: colors.gold, color: colors.gold }}>🔍 Check Availability</button>
               <button className="btn btn-primary" onClick={save}><Save size={14} /> Save Contract</button>
             </div>
           </div>
         </div>
       )}
-
-      {/* ============ CONFLICT RESOLUTION MODAL ============ */}
-      {conflictModal && (
-        <div className="modal-overlay" onClick={() => setConflictModal(null)}>
-          <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '620px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-              <h3 className="display-font" style={{ margin: 0, fontSize: '20px', fontWeight: 800, color: '#B45309' }}>
-                ⚠️ Cleaner conflict detected
-              </h3>
-              <button className="btn btn-sm" onClick={() => setConflictModal(null)}><X size={14} /></button>
-            </div>
-            <div style={{ padding: '12px 16px', background: '#FEF3C7', border: '1.5px solid #F59E0B', borderRadius: '10px', marginBottom: '14px', fontSize: '13px', color: '#78350F' }}>
-              Found <strong>{conflictModal.conflicts.length}</strong> conflict{conflictModal.conflicts.length > 1 ? 's' : ''} on upcoming dates. Each cleaner is checked independently. If a cleaner is already busy at the requested time, you'll see it below.
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '320px', overflowY: 'auto' }}>
-              {conflictModal.report.map((r, idx) => {
-                const d = new Date(r.date + 'T12:00:00');
-                const label = d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' });
-                return (
-                  <div key={idx} style={{ padding: '10px 14px', background: r.available ? '#F0FDF4' : '#FEE2E2', borderRadius: '8px', border: `1px solid ${r.available ? '#86EFAC' : '#FCA5A5'}` }}>
-                    <div style={{ fontSize: '13px', fontWeight: 700, display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                      <span>{label} · <span className="mono">{conflictModal.contract.timing}</span> · {r.cleaner}</span>
-                      {r.available ? <span style={{ color: '#166534' }}>✅ Available</span> : <span style={{ color: '#991B1B' }}>❌ Conflict</span>}
-                    </div>
-                    {!r.available && r.conflict && (
-                      <div style={{ fontSize: '12px', color: '#7F1D1D', marginTop: '6px' }}>
-                        <strong>Already assigned to:</strong> {r.conflict.clientName} · <span className="mono">{r.conflict.timing}</span>
-                        {r.conflict.location && <div style={{ color: '#991B1B' }}>📍 {r.conflict.location}</div>}
-                      </div>
-                    )}
-                    {!r.available && (
-                      <button className="btn btn-sm" style={{ marginTop: '8px', fontSize: '11px', padding: '4px 10px' }} onClick={() => setCleanerScheduleModal({ cleaner: r.cleaner, date: r.date })}>
-                        View {r.cleaner}'s schedule for {label}
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-            <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '18px', paddingTop: '14px', borderTop: `1px solid ${colors.border}`, flexWrap: 'wrap' }}>
-              <button className="btn" onClick={() => setConflictModal(null)}>← Change timing / cleaner</button>
-              <button className="btn" style={{ background: '#F59E0B', color: 'white', borderColor: '#F59E0B' }} onClick={() => commitSave(conflictModal.contract)}>
-                Continue anyway (I'll handle overlaps manually)
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* ============ CLEANER SCHEDULE MODAL ============ */}
-      {cleanerScheduleModal && (() => {
-        const scheduleList = findCleanerBookingsOnDate(cleanerScheduleModal.cleaner, cleanerScheduleModal.date, savedDays, bookings, currentDate);
-        const d = new Date(cleanerScheduleModal.date + 'T12:00:00');
-        const label = d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' });
-        return (
-          <div className="modal-overlay" onClick={() => setCleanerScheduleModal(null)}>
-            <div className="modal" onClick={e => e.stopPropagation()} style={{ maxWidth: '480px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
-                <h3 className="display-font" style={{ margin: 0, fontSize: '19px', fontWeight: 700 }}>
-                  {cleanerScheduleModal.cleaner}'s schedule
-                </h3>
-                <button className="btn btn-sm" onClick={() => setCleanerScheduleModal(null)}><X size={14} /></button>
-              </div>
-              <div style={{ fontSize: '13px', color: colors.ink + '99', marginBottom: '12px' }}>{label}</div>
-              {scheduleList.length === 0 ? (
-                <div style={{ padding: '20px', textAlign: 'center', color: colors.ink + '77', background: colors.soft, borderRadius: '8px' }}>
-                  No bookings scheduled for this day.
-                </div>
-              ) : (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-                  {scheduleList.sort((a, b) => a.interval.start - b.interval.start).map((b, idx) => (
-                    <div key={idx} style={{ padding: '10px 14px', background: 'white', border: `1px solid ${colors.border}`, borderRadius: '8px' }}>
-                      <div style={{ fontSize: '13px', fontWeight: 700, display: 'flex', gap: '10px', alignItems: 'center' }}>
-                        <span className="mono" style={{ color: colors.accent }}>{formatMinutes(b.interval.start)}–{formatMinutes(b.interval.end)}</span>
-                        <span>{b.clientName}</span>
-                      </div>
-                      {b.location && <div style={{ fontSize: '11px', color: colors.ink + '99', marginTop: '2px' }}>📍 {b.location}</div>}
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        );
-      })()}
     </div>
   );
 }
 
-function EarningsView({ allBookings, CLEANERS, colors, exportEarningsExcel }) {
+function EarningsView({ allBookings, CLEANERS, colors, exportEarningsExcel, isAdminMode }) {
   const [period, setPeriod] = useState('month');
   const now = new Date();
   const filterStart = new Date();
@@ -4014,7 +2522,7 @@ function EarningsView({ allBookings, CLEANERS, colors, exportEarningsExcel }) {
               <button key={k} className={`btn btn-sm ${period === k ? 'btn-primary' : ''}`} onClick={() => setPeriod(k)} style={{ border: 'none' }}>{lbl}</button>
             ))}
           </div>
-          {filtered.length > 0 && <button className="btn btn-primary" onClick={() => exportEarningsExcel(period, filtered)}><FileSpreadsheet size={14} /> Excel</button>}
+          {filtered.length > 0 && !isAdminMode && <button className="btn btn-primary" onClick={() => exportEarningsExcel(period, filtered)}><FileSpreadsheet size={14} /> Excel</button>}
         </div>
       </div>
 
@@ -4053,53 +2561,13 @@ function EarningsView({ allBookings, CLEANERS, colors, exportEarningsExcel }) {
   );
 }
 
-function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookings, date, colors, formatDateShort, exportPendingExcel, clientCredits, saveClientCredits, clients = [] }) {
+function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookings, date, colors, formatDateShort, exportPendingExcel, clientCredits, saveClientCredits, isAdminMode }) {
   const [expanded, setExpanded] = useState(new Set());
   const [searchQuery, setSearchQuery] = useState('');
-  const [clientFilter, setClientFilter] = useState('');
   const [dateFrom, setDateFrom] = useState('');
   const [dateTo, setDateTo] = useState('');
-  // Toggle between Outstanding (unpaid) and Paid (historical) views
-  const [viewMode, setViewMode] = useState('outstanding'); // 'outstanding' | 'paid'
   // Payment modal state: null when closed, or { items, defaultType, defaultAmount, clientName, date }
   const [payModal, setPayModal] = useState(null);
-
-  // Build a sorted unique list of ALL clients. Merges:
-  //   1. Every client from the Clients tab (the full registered list — 306 clients)
-  //   2. Any extra names found in booking history (in case a client was booked
-  //      without being added to Clients, or spelled differently).
-  // User wants to be able to filter by ANY client, even ones who have no debt.
-  const allClientsWithPending = React.useMemo(() => {
-    const seen = new Set();
-    const list = [];
-    // Start with the registered Clients list
-    (clients || []).forEach(c => {
-      const n = (c.name || '').trim();
-      if (!n || seen.has(n.toLowerCase())) return;
-      seen.add(n.toLowerCase());
-      list.push(n);
-    });
-    // Also include any historical booking names not in the clients list
-    allBookings.forEach(b => {
-      const n = (b.clientName || '').trim();
-      if (!n || seen.has(n.toLowerCase())) return;
-      seen.add(n.toLowerCase());
-      list.push(n);
-    });
-    return list.sort((a, b) => a.localeCompare(b));
-  }, [clients, allBookings]);
-
-  // Separate count for clients with OUTSTANDING balance (shown as a secondary stat)
-  const clientsWithDebt = React.useMemo(() => {
-    const seen = new Set();
-    allBookings
-      .filter(b => b.paymentStatus !== 'PAID' && b.paymentStatus !== 'CANCELLED' && b.total > 0)
-      .forEach(b => {
-        const n = (b.clientName || '').trim().toLowerCase();
-        if (n) seen.add(n);
-      });
-    return seen.size;
-  }, [allBookings]);
   const toggleExpand = (key) => {
     const next = new Set(expanded);
     if (next.has(key)) next.delete(key); else next.add(key);
@@ -4110,11 +2578,9 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
   const allPending = allBookings.filter(b => b.paymentStatus !== 'PAID' && b.paymentStatus !== 'CANCELLED' && b.total > 0);
   const allPendingTotal = allPending.reduce((s, b) => s + b.total, 0);
 
-  // Apply filters (search text + client dropdown + date range)
+  // Apply filters (search text + date range)
   const q = searchQuery.trim().toLowerCase();
-  const normClient = (s) => (s || '').trim().toLowerCase();
   const pending = allPending.filter(b => {
-    if (clientFilter && normClient(b.clientName) !== normClient(clientFilter)) return false;
     if (dateFrom && b.date < dateFrom) return false;
     if (dateTo && b.date > dateTo) return false;
     if (q) {
@@ -4124,8 +2590,8 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
     return true;
   });
   const totalPending = pending.reduce((s, b) => s + b.total, 0);
-  const isFiltered = q.length > 0 || clientFilter.length > 0 || dateFrom.length > 0 || dateTo.length > 0;
-  const clearFilters = () => { setSearchQuery(''); setClientFilter(''); setDateFrom(''); setDateTo(''); };
+  const isFiltered = q.length > 0 || dateFrom.length > 0 || dateTo.length > 0;
+  const clearFilters = () => { setSearchQuery(''); setDateFrom(''); setDateTo(''); };
 
   // Group by client, then by day (so multiple cleaners on the same day for the same client roll up into one payment)
   const byClient = {};
@@ -4217,7 +2683,7 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
 
   // Actually apply the payment when the user confirms in the modal.
   // Now handles multi-date bulk payments by grouping items by their booking date.
-  const confirmPayment = async ({ paymentType, amountReceived, keepOriginalMethod, paidDate }) => {
+  const confirmPayment = async ({ paymentType, amountReceived, keepOriginalMethod }) => {
     if (!payModal) return;
     const ids = new Set(payModal.items.map(i => i.id));
     const dates = payModal.dates || [];
@@ -4226,10 +2692,9 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
     const overpayment = received - owed;
 
     // Build the updater. If "keep original method" is on (bulk case), don't overwrite paymentType.
-    const paidDateStr = paidDate || new Date().toISOString().split('T')[0];
     const applyUpdate = (list) => list.map(b => {
       if (!ids.has(b.id)) return b;
-      const patch = { paymentStatus: 'PAID', paidDate: paidDateStr };
+      const patch = { paymentStatus: 'PAID' };
       if (!keepOriginalMethod) patch.paymentType = paymentType;
       return { ...b, ...patch };
     });
@@ -4311,34 +2776,11 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
   const today = new Date().setHours(0, 0, 0, 0);
   const daysOverdue = (d) => Math.floor((today - new Date(d).setHours(0, 0, 0, 0)) / (1000 * 60 * 60 * 24));
 
-  // ===== PAID VIEW DATA =====
-  // Collect all PAID bookings and group them for the "Paid" tab
-  const paidList = React.useMemo(() => {
-    const paid = allBookings.filter(b => b.paymentStatus === 'PAID' && b.total > 0);
-    // Apply same filter set as outstanding (client, date range, search)
-    const q2 = searchQuery.trim().toLowerCase();
-    return paid.filter(b => {
-      if (clientFilter && normClient(b.clientName) !== normClient(clientFilter)) return false;
-      if (dateFrom && (b.paidDate || b.date) < dateFrom) return false;
-      if (dateTo && (b.paidDate || b.date) > dateTo) return false;
-      if (q2) {
-        const blob = `${b.clientName || ''} ${b.cleaner || ''} ${b.location || ''} ${b.phone || ''}`.toLowerCase();
-        if (!blob.includes(q2)) return false;
-      }
-      return true;
-    }).sort((a, b) => (b.paidDate || b.date).localeCompare(a.paidDate || a.date));
-  }, [allBookings, searchQuery, clientFilter, dateFrom, dateTo]);
-  const totalPaid = paidList.reduce((s, b) => s + b.total, 0);
-  const paidCashTotal = paidList.filter(b => b.paymentType === 'CASH').reduce((s, b) => s + b.total, 0);
-  const paidOnlineTotal = paidList.filter(b => b.paymentType === 'ONLINE').reduce((s, b) => s + b.total, 0);
-
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
         <div>
-          <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>
-            {viewMode === 'outstanding' ? 'Pending Payments' : 'Paid Payments History'}
-          </h2>
+          <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Pending Payments</h2>
           <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>
             {isFiltered ? (
               <>Showing <strong>{pending.length}</strong> of {allPending.length} unpaid jobs · <strong>{groups.length}</strong> {groups.length === 1 ? 'client' : 'clients'}</>
@@ -4358,18 +2800,7 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
               <Check size={14} /> Mark All {pending.length} Paid
             </button>
           )}
-          {(viewMode === 'outstanding' ? pending.length > 0 : paidList.length > 0) && (
-            <button
-              className="btn btn-primary"
-              onClick={() => exportPendingExcel({
-                mode: viewMode,
-                dateFrom, dateTo, clientFilter,
-              })}
-              title={`Export ${viewMode === 'paid' ? 'paid history' : 'outstanding'} with current filters${dateFrom || dateTo ? ` (${dateFrom || 'start'} → ${dateTo || 'today'})` : ''}`}
-            >
-              <FileSpreadsheet size={14} /> Excel{(dateFrom || dateTo || clientFilter) ? ' (filtered)' : ''}
-            </button>
-          )}
+          {pending.length > 0 && !isAdminMode && <button className="btn btn-primary" onClick={exportPendingExcel}><FileSpreadsheet size={14} /> Excel</button>}
           <div style={{ padding: '12px 20px', background: pending.length ? '#FEF3C7' : colors.accentLight, border: `1.5px solid ${pending.length ? colors.warning : colors.accent}`, borderRadius: '10px', textAlign: 'right' }}>
             <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600 }}>{isFiltered ? 'Filtered' : 'Outstanding'}</div>
             <div className="display-font" style={{ fontSize: '24px', fontWeight: 800, color: pending.length ? colors.warning : colors.accent }}>{totalPending.toFixed(2)} AED</div>
@@ -4428,42 +2859,6 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
         );
       })()}
 
-      {/* ===== VIEW MODE TOGGLE: Outstanding vs Paid ===== */}
-      <div style={{ display: 'inline-flex', gap: '8px', marginBottom: '16px', background: colors.soft, padding: '6px', borderRadius: '10px', border: `1px solid ${colors.border}` }}>
-        <button
-          onClick={() => setViewMode('outstanding')}
-          style={{
-            padding: '8px 18px',
-            background: viewMode === 'outstanding' ? 'white' : 'transparent',
-            color: viewMode === 'outstanding' ? colors.rust : colors.ink + 'AA',
-            border: 'none',
-            borderRadius: '7px',
-            fontWeight: 700,
-            fontSize: '13px',
-            cursor: 'pointer',
-            boxShadow: viewMode === 'outstanding' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
-          }}
-        >
-          🔴 Outstanding ({allPending.length})
-        </button>
-        <button
-          onClick={() => setViewMode('paid')}
-          style={{
-            padding: '8px 18px',
-            background: viewMode === 'paid' ? 'white' : 'transparent',
-            color: viewMode === 'paid' ? colors.accent : colors.ink + 'AA',
-            border: 'none',
-            borderRadius: '7px',
-            fontWeight: 700,
-            fontSize: '13px',
-            cursor: 'pointer',
-            boxShadow: viewMode === 'paid' ? '0 1px 3px rgba(0,0,0,0.08)' : 'none',
-          }}
-        >
-          ✅ Paid History ({allBookings.filter(b => b.paymentStatus === 'PAID' && b.total > 0).length})
-        </button>
-      </div>
-
       {/* Search & date filter bar */}
       <div style={{ display: 'flex', gap: '10px', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', background: 'white', padding: '10px 12px', borderRadius: '10px', border: `1px solid ${colors.border}` }}>
         <div style={{ position: 'relative', flex: '1 1 260px', minWidth: '200px' }}>
@@ -4475,18 +2870,6 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
             placeholder="Search by client, cleaner, location or phone…"
             style={{ width: '100%', padding: '9px 12px 9px 36px', border: `1px solid ${colors.border}`, borderRadius: '8px', fontSize: '13px', background: colors.soft + '55', outline: 'none' }}
           />
-        </div>
-        {/* Client dropdown — scroll through every client with outstanding balance */}
-        <div style={{ display: 'flex', alignItems: 'center', gap: '6px', minWidth: '220px' }}>
-          <label style={{ fontSize: '12px', color: colors.ink + '99', fontWeight: 600, whiteSpace: 'nowrap' }}>Client:</label>
-          <select
-            value={clientFilter}
-            onChange={e => setClientFilter(e.target.value)}
-            style={{ padding: '8px 10px', border: `1px solid ${colors.border}`, borderRadius: '8px', fontSize: '13px', background: colors.soft + '55', outline: 'none', minWidth: '180px', maxWidth: '240px' }}
-          >
-            <option value="">All clients ({allClientsWithPending.length}) — {clientsWithDebt} with debt</option>
-            {allClientsWithPending.map(n => <option key={n} value={n}>{n}</option>)}
-          </select>
         </div>
         <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
           <label style={{ fontSize: '12px', color: colors.ink + '99', fontWeight: 600, whiteSpace: 'nowrap' }}>
@@ -4518,81 +2901,7 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
         )}
       </div>
 
-      {/* ===== PAID HISTORY VIEW ===== */}
-      {viewMode === 'paid' ? (
-        <div style={{ background: 'white', border: `1px solid ${colors.border}`, borderRadius: '12px', overflow: 'hidden' }}>
-          {/* Summary bar at top */}
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: '0', background: colors.soft, borderBottom: `1px solid ${colors.border}` }}>
-            <div style={{ padding: '14px 18px', borderRight: `1px solid ${colors.border}` }}>
-              <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600 }}>Payments shown</div>
-              <div className="display-font" style={{ fontSize: '20px', fontWeight: 800, marginTop: '2px' }}>{paidList.length}</div>
-            </div>
-            <div style={{ padding: '14px 18px', borderRight: `1px solid ${colors.border}` }}>
-              <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600 }}>Total collected</div>
-              <div className="display-font" style={{ fontSize: '20px', fontWeight: 800, color: colors.accent, marginTop: '2px' }}>{totalPaid.toFixed(2)} AED</div>
-            </div>
-            <div style={{ padding: '14px 18px', borderRight: `1px solid ${colors.border}` }}>
-              <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600 }}>💵 Cash</div>
-              <div className="display-font" style={{ fontSize: '20px', fontWeight: 800, color: '#D97706', marginTop: '2px' }}>{paidCashTotal.toFixed(2)}</div>
-            </div>
-            <div style={{ padding: '14px 18px' }}>
-              <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600 }}>💳 Online</div>
-              <div className="display-font" style={{ fontSize: '20px', fontWeight: 800, color: '#2563EB', marginTop: '2px' }}>{paidOnlineTotal.toFixed(2)}</div>
-            </div>
-          </div>
-          {paidList.length === 0 ? (
-            <div style={{ padding: '50px 20px', textAlign: 'center' }}>
-              <div style={{ fontSize: '48px', marginBottom: '8px' }}>💰</div>
-              <h3 className="display-font" style={{ margin: '0 0 6px', fontSize: '20px', fontWeight: 700 }}>No paid payments match these filters</h3>
-              <p style={{ margin: 0, fontSize: '13px', color: colors.ink + '99' }}>
-                {isFiltered ? 'Try clearing the filters above.' : 'Mark jobs as paid in the Outstanding view — they will appear here with their payment dates.'}
-              </p>
-            </div>
-          ) : (
-            <div style={{ overflowX: 'auto' }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
-                <thead>
-                  <tr style={{ background: colors.soft + 'AA', borderBottom: `1.5px solid ${colors.border}` }}>
-                    <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>📅 Paid on</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Service date</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Client</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Cleaner</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'left', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Method</th>
-                    <th style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Amount</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {paidList.map((b, idx) => {
-                    const paidD = b.paidDate ? new Date(b.paidDate + 'T12:00:00') : null;
-                    const paidLabel = paidD ? paidD.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
-                    const serviceD = new Date(b.date + 'T12:00:00');
-                    const serviceLabel = serviceD.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-                    const payColor = b.paymentType === 'CASH' ? '#D97706' : '#2563EB';
-                    return (
-                      <tr key={idx} style={{ borderBottom: `1px solid ${colors.border}`, background: idx % 2 === 0 ? 'transparent' : colors.soft + '20' }}>
-                        <td className="mono" style={{ padding: '10px 14px', fontWeight: 700, color: colors.accent }}>{paidLabel}</td>
-                        <td className="mono" style={{ padding: '10px 14px', color: colors.ink + 'AA' }}>{serviceLabel}</td>
-                        <td style={{ padding: '10px 14px', fontWeight: 600 }}>
-                          {b.clientName || '—'}
-                          {b.location && <div style={{ fontSize: '10px', color: colors.ink + '77', marginTop: '2px' }}>{b.location}</div>}
-                        </td>
-                        <td style={{ padding: '10px 14px', fontWeight: 500 }}>{b.cleaner || '—'}</td>
-                        <td style={{ padding: '10px 14px' }}>
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '3px 10px', borderRadius: '99px', background: payColor + '22', color: payColor, fontSize: '11px', fontWeight: 700 }}>
-                            <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: payColor }}></span>
-                            {b.paymentType || 'ONLINE'}
-                          </span>
-                        </td>
-                        <td className="mono" style={{ padding: '10px 14px', textAlign: 'right', fontWeight: 700, color: colors.accent }}>{b.total.toFixed(2)} AED</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      ) : pending.length === 0 ? (
+      {pending.length === 0 ? (
         isFiltered ? (
           <div style={{ background: 'white', borderRadius: '12px', border: `1px dashed ${colors.border}`, padding: '50px 20px', textAlign: 'center' }}>
             <Search size={40} style={{ color: colors.ink + '55', marginBottom: '12px' }} />
@@ -4759,8 +3068,6 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
   const [paymentType, setPaymentType] = useState(modal.defaultType || 'CASH');
   const [keepOriginalMethod, setKeepOriginalMethod] = useState(isBulk && hasMixedTypes);
   const [amountReceived, setAmountReceived] = useState(String(modal.owedAmount));
-  // Date the payment was received (defaults to today, user can change)
-  const [paidDate, setPaidDate] = useState(new Date().toISOString().split('T')[0]);
   const owed = modal.owedAmount;
   const received = Number(amountReceived) || 0;
   const diff = received - owed;
@@ -4887,23 +3194,10 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
           </div>
         )}
 
-        {/* Payment date — defaults to today, user can change */}
-        <div style={{ marginBottom: '16px' }}>
-          <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600, marginBottom: '6px' }}>
-            📅 Date payment received
-          </div>
-          <input
-            type="date"
-            value={paidDate}
-            onChange={e => setPaidDate(e.target.value)}
-            style={{ width: '100%', padding: '10px 12px', border: `1px solid ${colors.border}`, borderRadius: '8px', fontSize: '13px', background: colors.soft + '55' }}
-          />
-        </div>
-
         <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
           <button onClick={onClose} style={{ padding: '10px 18px', border: `1px solid ${colors.border}`, background: 'white', borderRadius: '8px', fontSize: '13px', fontWeight: 600, cursor: 'pointer' }}>Cancel</button>
           <button
-            onClick={() => onConfirm({ paymentType, amountReceived: Number(amountReceived), keepOriginalMethod, paidDate })}
+            onClick={() => onConfirm({ paymentType, amountReceived: Number(amountReceived), keepOriginalMethod })}
             className="btn btn-primary"
             style={{ padding: '10px 22px', fontSize: '13px' }}
             disabled={received <= 0}
@@ -4916,755 +3210,7 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
   );
 }
 
-// =====================================================================
-// BOOKING PLAN VIEW — DAILY BOOKING SUGGESTION ENGINE
-// Reads from recurring_clients + current/saved bookings and shows:
-//   - Dashboard stats (expected, booked, to-contact, conflicts, revenue)
-//   - 🔴 Clients to Contact (not yet booked)
-//   - 🟢 Already Booked (confirmed)
-//   - ⚠️ Cleaner conflicts
-//   - 7-day forecast
-// Also includes a WhatsApp "Contact Client" quick-action.
-// =====================================================================
-function BookingPlanView({ recurringClients, savedDays, setSavedDays, bookings, setBookings, date, colors, clients, companyInfo, allCleaners, setView, setDate, showStatus, scheduledBookings = [], saveScheduledBookings, contracts = [] }) {
-  const [targetDate, setTargetDate] = React.useState(date);
-  const [search, setSearch] = React.useState('');
-  React.useEffect(() => { setTargetDate(date); }, [date]);
-
-  const plan = React.useMemo(
-    () => buildDailyPlan(recurringClients, targetDate, savedDays, bookings, date),
-    [recurringClients, targetDate, savedDays, bookings, date]
-  );
-
-  // Grouping
-  const filtered = plan.filter(r => !search || r.pattern.client_name.toLowerCase().includes(search.toLowerCase()));
-  const confirmed = filtered.filter(r => r.isBooked);
-  const toContactDue = filtered.filter(r => !r.isBooked && r.status === '🟢 DUE TODAY');
-  const toContactLikely = filtered.filter(r => !r.isBooked && r.status === '🟡 LIKELY DUE');
-  const overdue = filtered.filter(r => !r.isBooked && r.status === '🔴 OVERDUE');
-  const conflicts = filtered.filter(r => r.conflict);
-
-  // Expected revenue: sum of hours × rate for all suggested bookings
-  const estimateRevenue = (p) => {
-    const t = parseTimingToMinutes(p.suggested_time);
-    const hours = t ? (t.end - t.start) / 60 : 2;
-    return hours * (p.rate_per_hour || 25);
-  };
-  const expectedRevenue = plan
-    .filter(r => r.match && !r.isBooked)
-    .reduce((s, r) => s + estimateRevenue(r.pattern), 0);
-  const bookedRevenue = plan
-    .filter(r => r.isBooked && r.bookingRow)
-    .reduce((s, r) => {
-      const t = parseTimingToMinutes(r.bookingRow.timing);
-      const hrs = t ? (t.end - t.start) / 60 : 2;
-      return s + hrs * (r.bookingRow.pricePerHour || 0);
-    }, 0);
-
-  const formatDateLabel = (dStr) => {
-    const d = new Date(dStr + 'T12:00:00');
-    return d.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
-  };
-
-  // Scheduled bookings (Book Later) for the target date — shown as suggestions requiring
-  // manual review before being added to the actual booking list.
-  const scheduledForDay = React.useMemo(() => {
-    return (scheduledBookings || []).filter(s => s.date === targetDate && s.status === 'pending');
-  }, [scheduledBookings, targetDate]);
-
-  // ===== HISTORICAL SUGGESTIONS =====
-  // Looks at the last 60 days and finds clients who booked on the same day-of-week
-  // as the target date. Pre-fills with their most common cleaner/time/rate.
-  const historicalSuggestions = React.useMemo(() => {
-    return analyzeHistoricalPattern(targetDate, savedDays, 60);
-  }, [savedDays, targetDate]);
-
-  // Confirm a historical suggestion → create a booking with pre-filled details
-  const confirmHistoricalSuggestion = (sug) => {
-    // Prefer the client's current info from the Clients list, fall back to history
-    const client = (clients || []).find(cl =>
-      (cl.name || '').trim().toLowerCase() === sug.clientName.toLowerCase() ||
-      (sug.clientId && cl.id === sug.clientId)
-    );
-    const newBooking = {
-      id: 'b_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      clientId: client?.id || sug.clientId || null,
-      clientName: sug.clientName,
-      phone: client?.phone || sug.phone || '',
-      location: client?.address || sug.location || '',
-      lat: client?.lat != null ? client.lat : sug.lat,
-      lng: client?.lng != null ? client.lng : sug.lng,
-      cleaner: sug.cleaner || 'Leah',
-      timing: sug.timing || '',
-      pricePerHour: sug.rate || 25,
-      withMaterials: !!sug.withMaterials,
-      paymentType: sug.paymentType || 'ONLINE',
-      pickupType: 'OFFICE',
-      paymentStatus: 'PENDING', source: 'history',
-    };
-    const currentDateStr = date;
-    if (targetDate === currentDateStr) {
-      const kept = bookings.filter(b => b.clientName || b.location || (b.cleaner !== 'Leah') || b.timing);
-      setBookings([...kept, newBooking]);
-    } else {
-      const existing = savedDays[targetDate]?.bookings || [];
-      const updated = { ...savedDays, [targetDate]: { bookings: [...existing, newBooking], savedAt: new Date().toISOString() } };
-      setSavedDays(updated);
-      try { localStorage.setItem('sparkle_all_days', JSON.stringify(updated)); } catch (e) {}
-    }
-    showStatus && showStatus(`✓ Added ${sug.clientName} to ${targetDate}`);
-  };
-
-  const addAllHistorical = () => {
-    if (historicalSuggestions.length === 0) return;
-    if (!confirm(`Add all ${historicalSuggestions.length} historical suggestions to ${targetDate}?`)) return;
-    historicalSuggestions.forEach(sug => confirmHistoricalSuggestion(sug));
-  };
-
-  // CONTRACTS due on the target date — only shown for FUTURE dates (today's are already
-  // auto-filled). Each row represents a contract × cleaner combination. User can add
-  // or dismiss each one individually to avoid accidental duplicates.
-  const contractsForDay = React.useMemo(() => {
-    const todayStr = new Date().toISOString().split('T')[0];
-    if (targetDate <= todayStr) return []; // today & past: auto-filled or historical
-    const matching = (contracts || []).filter(c => contractRunsOnDate(c, targetDate));
-    const rows = [];
-    const existingBookings = savedDays[targetDate]?.bookings || [];
-    const normalize = (s) => (s || '').trim().toLowerCase();
-    matching.forEach(c => {
-      const cleaners = Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [c.cleaner].filter(Boolean);
-      cleaners.forEach(cleanerName => {
-        // Skip if already added to the saved day for this (client + time + cleaner)
-        const alreadyAdded = existingBookings.some(b =>
-          normalize(b.clientName) === normalize(c.clientName) &&
-          normalize(b.cleaner) === normalize(cleanerName) &&
-          b.timing === c.timing
-        );
-        if (alreadyAdded) return;
-        rows.push({
-          id: `${c.id}__${cleanerName}`,
-          contract: c,
-          cleaner: cleanerName,
-          clientName: c.clientName,
-          clientId: c.clientId,
-          timing: c.timing,
-          pricePerHour: c.pricePerHour,
-          withMaterials: c.withMaterials,
-          paymentType: c.paymentType,
-        });
-      });
-    });
-    return rows;
-  }, [contracts, targetDate, savedDays]);
-
-  const confirmContract = (row) => {
-    const client = (clients || []).find(cl => cl.id === row.clientId);
-    const newBooking = {
-      id: 'b_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      clientId: row.clientId, clientName: row.clientName,
-      phone: client?.phone || '', location: client?.address || '',
-      lat: client?.lat, lng: client?.lng,
-      cleaner: row.cleaner, timing: row.timing,
-      pricePerHour: row.pricePerHour, withMaterials: row.withMaterials,
-      paymentType: row.paymentType, pickupType: 'OFFICE',
-      paymentStatus: 'PENDING', source: 'contract',
-    };
-    const existing = savedDays[targetDate]?.bookings || [];
-    const updated = { ...savedDays, [targetDate]: { bookings: [...existing, newBooking], savedAt: new Date().toISOString() } };
-    setSavedDays(updated);
-    try { localStorage.setItem('sparkle_all_days', JSON.stringify(updated)); } catch (e) {}
-    showStatus && showStatus(`✓ Added ${row.clientName} (${row.cleaner}) to ${targetDate}`);
-  };
-
-  const addAllContracts = () => {
-    if (contractsForDay.length === 0) return;
-    if (!confirm(`Add all ${contractsForDay.length} contract bookings to ${targetDate}?`)) return;
-    const existing = savedDays[targetDate]?.bookings || [];
-    const toAdd = contractsForDay.map(row => {
-      const client = (clients || []).find(cl => cl.id === row.clientId);
-      return {
-        id: 'b_' + Date.now() + '_' + Math.random().toString(36).slice(2, 9) + '_' + row.id,
-        clientId: row.clientId, clientName: row.clientName,
-        phone: client?.phone || '', location: client?.address || '',
-        lat: client?.lat, lng: client?.lng,
-        cleaner: row.cleaner, timing: row.timing,
-        pricePerHour: row.pricePerHour, withMaterials: row.withMaterials,
-        paymentType: row.paymentType, pickupType: 'OFFICE',
-        paymentStatus: 'PENDING', source: 'contract',
-      };
-    });
-    const updated = { ...savedDays, [targetDate]: { bookings: [...existing, ...toAdd], savedAt: new Date().toISOString() } };
-    setSavedDays(updated);
-    try { localStorage.setItem('sparkle_all_days', JSON.stringify(updated)); } catch (e) {}
-    showStatus && showStatus(`✓ Added ${toAdd.length} contract booking${toAdd.length > 1 ? 's' : ''}`);
-  };
-
-  // 7-day forecast
-  const forecast7 = React.useMemo(() => {
-    const results = [];
-    for (let i = 0; i < 7; i++) {
-      const d = new Date(targetDate + 'T12:00:00');
-      d.setDate(d.getDate() + i);
-      const dStr = d.toISOString().slice(0, 10);
-      const dayPlan = buildDailyPlan(recurringClients, dStr, savedDays, i === 0 && dStr === date ? bookings : [], date);
-      results.push({
-        date: dStr,
-        label: d.toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' }),
-        expected: dayPlan.filter(r => r.match && !r.isBooked).length,
-        confirmed: dayPlan.filter(r => r.isBooked).length,
-        toContact: dayPlan.filter(r => !r.isBooked && (r.status === '🟢 DUE TODAY' || r.status === '🟡 LIKELY DUE')).length,
-        overdue: dayPlan.filter(r => !r.isBooked && r.status === '🔴 OVERDUE').length,
-        revenue: dayPlan.filter(r => r.match && !r.isBooked).reduce((s, r) => s + estimateRevenue(r.pattern), 0),
-      });
-    }
-    return results;
-  }, [recurringClients, targetDate, savedDays, bookings, date]);
-
-  const sendWhatsApp = (p) => {
-    const client = clients.find(c => (c.name || '').trim().toLowerCase() === p.client_name.trim().toLowerCase());
-    const phoneRaw = client?.phone || '';
-    if (!phoneRaw) {
-      alert(`No phone saved for ${p.client_name}. Add it in the Clients tab first.`);
-      return;
-    }
-    let digits = String(phoneRaw).replace(/[^\d]/g, '');
-    if (digits.startsWith('00')) digits = digits.slice(2);
-    if (digits.startsWith('0')) digits = '971' + digits.slice(1);
-    if (!digits.startsWith('971') && digits.length <= 9) digits = '971' + digits;
-    const [y, m, d] = targetDate.split('-');
-    const dateFormatted = `${d}/${m}/${y}`;
-    const company = companyInfo?.name || 'AR Cleaning Services';
-    const msg = `Hello ${p.client_name},\n\nWe'd like to confirm your usual cleaning for ${dateFormatted}.\n\n🕐 Preferred time: ${p.suggested_time}\n💰 Rate: ${p.rate_per_hour} AED/hour\n\nShall we proceed? Please reply to confirm.\n\n— ${company}`;
-    window.open(`https://wa.me/${digits}?text=${encodeURIComponent(msg)}`, '_blank');
-  };
-
-  // CREATE A PRE-FILLED BOOKING FROM A PATTERN
-  // Finds matching client in the clients list (or creates a new ad-hoc entry), builds
-  // a complete booking row with cleaner/time/rate/materials/payment, pushes it into
-  // the current day's bookings (or the saved day if target != today), then jumps to
-  // the Bookings tab so the user can finalize + save.
-  const goToBookings = (p) => {
-    // 1. Try to match an existing client by name
-    const normalize = (s) => (s || '').trim().toLowerCase();
-    const existingClient = clients.find(c => normalize(c.name) === normalize(p.client_name));
-
-    // 2. Build the pre-filled booking row
-    const newBooking = {
-      id: 'b_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      clientId: existingClient?.id || null,
-      clientName: p.client_name,
-      phone: existingClient?.phone || '',
-      location: existingClient?.address || '',
-      lat: existingClient?.lat || null,
-      lng: existingClient?.lng || null,
-      cleaner: p.suggested_cleaner || 'Leah',
-      timing: p.suggested_time || '',
-      pricePerHour: p.rate_per_hour || 25,
-      withMaterials: !!p.with_materials,
-      paymentType: p.payment_type || 'ONLINE',
-      pickupType: 'OFFICE',
-      paymentStatus: 'PENDING',
-    };
-
-    // 3. Decide where it goes: current day (bookings state) vs. historical saved day
-    const currentDateStr = date;
-    if (targetDate === currentDateStr) {
-      // Add to today's current bookings (filter out any blank starter row)
-      const kept = bookings.filter(b => b.clientName || b.location || b.cleaner !== 'Leah' || b.timing);
-      setBookings([...kept, newBooking]);
-      showStatus && showStatus(`✓ Added ${p.client_name} to today's bookings`);
-    } else {
-      // Add to the saved day for the target date (or create it if it doesn't exist)
-      const existing = savedDays[targetDate]?.bookings || [];
-      const updated = {
-        ...savedDays,
-        [targetDate]: {
-          bookings: [...existing, newBooking],
-          savedAt: new Date().toISOString(),
-        },
-      };
-      setSavedDays(updated);
-      try { localStorage.setItem('sparkle_all_days', JSON.stringify(updated)); } catch (e) {}
-      showStatus && showStatus(`✓ Added ${p.client_name} to ${targetDate}`);
-    }
-
-    // 4. Jump to Bookings tab on the target date
-    setDate(targetDate);
-    setView('input');
-  };
-
-  // Confirm a scheduled booking: add it to the actual day + mark it as added.
-  const confirmScheduled = (s) => {
-    const newBooking = {
-      id: 'b_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      clientId: s.clientId, clientName: s.clientName,
-      phone: s.phone || '', location: s.location || '', lat: s.lat, lng: s.lng,
-      cleaner: s.cleaner || 'Leah', timing: s.timing || '',
-      pricePerHour: s.pricePerHour || 25,
-      withMaterials: !!s.withMaterials,
-      paymentType: s.paymentType || 'ONLINE',
-      pickupType: s.pickupType || 'OFFICE',
-      paymentStatus: 'PENDING', notes: s.notes || '',
-    };
-    const currentDateStr = date;
-    if (targetDate === currentDateStr) {
-      const kept = bookings.filter(b => b.clientName || b.location || (b.cleaner !== 'Leah') || b.timing);
-      setBookings([...kept, newBooking]);
-    } else {
-      const existing = savedDays[targetDate]?.bookings || [];
-      const updated = { ...savedDays, [targetDate]: { bookings: [...existing, newBooking], savedAt: new Date().toISOString() } };
-      setSavedDays(updated);
-      try { localStorage.setItem('sparkle_all_days', JSON.stringify(updated)); } catch (e) {}
-    }
-    // Mark the scheduled booking as added so it stops showing as a suggestion
-    if (saveScheduledBookings) {
-      const next = scheduledBookings.map(x => x.id === s.id ? { ...x, status: 'added', autoAdded: true } : x);
-      saveScheduledBookings(next);
-    }
-    showStatus && showStatus(`✓ Added ${s.clientName} to ${targetDate}`);
-    setDate(targetDate);
-    setView('input');
-  };
-
-  // Dismiss a scheduled booking (mark as cancelled so it stops suggesting).
-  const dismissScheduled = (s) => {
-    if (!confirm(`Dismiss the Book Later for ${s.clientName} on ${s.date}?\n\nThis won't delete anything, just removes it from the Plan suggestions.`)) return;
-    if (saveScheduledBookings) {
-      const next = scheduledBookings.map(x => x.id === s.id ? { ...x, status: 'cancelled' } : x);
-      saveScheduledBookings(next);
-    }
-    showStatus && showStatus(`✓ Dismissed ${s.clientName}`);
-  };
-
-  const Row = ({ r, showContactBtn }) => {
-    const p = r.pattern;
-    const confColor = r.confidence === 'HIGH' ? colors.accent : r.confidence === 'MEDIUM' ? colors.gold : colors.ink + '99';
-    return (
-      <div style={{
-        background: 'white',
-        border: `1.5px solid ${r.conflict ? '#DC2626' : colors.border}`,
-        borderRadius: '10px',
-        padding: '12px 14px',
-        display: 'grid',
-        gridTemplateColumns: 'minmax(170px, 1.4fr) minmax(120px, 1fr) minmax(100px, 0.8fr) minmax(120px, 1fr) auto',
-        gap: '10px',
-        alignItems: 'center',
-      }}>
-        <div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '14px', fontWeight: 700 }}>{p.client_name}</span>
-            {(() => {
-              const visits = p.visits_2mo || 0;
-              let tier = null;
-              if (visits >= 30) tier = { label: '🔥 TOP CLIENT', bg: '#FEE2E2', color: '#991B1B' };
-              else if (visits >= 10) tier = { label: '⭐ HIGH', bg: '#FEF3C7', color: '#78350F' };
-              else if (visits >= 5) tier = { label: '✓ REGULAR', bg: '#DBEAFE', color: '#1E40AF' };
-              if (!tier) return null;
-              return <span style={{ fontSize: '9px', fontWeight: 800, padding: '2px 6px', borderRadius: '4px', background: tier.bg, color: tier.color, letterSpacing: '0.3px' }}>{tier.label}</span>;
-            })()}
-          </div>
-          <div style={{ fontSize: '11px', color: colors.ink + '99', marginTop: '2px' }}>{r.reason}</div>
-          <div style={{ fontSize: '10px', color: colors.ink + '77', marginTop: '2px' }}>
-            {p.visits_2mo || 0} visits · {(p.rev_2mo || 0).toFixed(0)} AED last 2mo
-          </div>
-        </div>
-        <div>
-          <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Cadence</div>
-          <div style={{ fontSize: '13px', fontWeight: 600 }}>{p.cadence} · {p.day_of_week}</div>
-        </div>
-        <div>
-          <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Time</div>
-          <div className="mono" style={{ fontSize: '13px', fontWeight: 600 }}>{p.suggested_time}</div>
-        </div>
-        <div>
-          <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Cleaner</div>
-          <div style={{ fontSize: '13px', fontWeight: 600, color: confColor }}>
-            {p.suggested_cleaner} <span style={{ fontWeight: 400, opacity: 0.6, fontSize: '11px' }}>({p.cleaner_pct}%)</span>
-          </div>
-          {r.conflict && (
-            <div style={{ fontSize: '10px', color: '#991B1B', fontWeight: 700, marginTop: '2px' }}>
-              ⚠️ Busy — {r.conflict.conflictWith} <span className="mono">{r.conflict.conflictTiming}</span>
-            </div>
-          )}
-        </div>
-        <div style={{ display: 'flex', gap: '6px', flexDirection: 'column', alignItems: 'flex-end' }}>
-          <div style={{ fontSize: '11px', color: colors.ink + '77' }}>{p.rate_per_hour} AED/hr</div>
-          {showContactBtn && (
-            <div style={{ display: 'flex', gap: '4px' }}>
-              <button className="btn btn-sm" onClick={() => sendWhatsApp(p)} style={{ background: '#25D366', borderColor: '#25D366', color: 'white', fontSize: '11px', padding: '4px 8px' }}>
-                📱 Contact
-              </button>
-              <button className="btn btn-sm" onClick={() => goToBookings(p)} style={{ fontSize: '11px', padding: '4px 8px' }}>
-                + Book
-              </button>
-            </div>
-          )}
-          {r.isBooked && <span style={{ fontSize: '11px', color: colors.accent, fontWeight: 700 }}>✅ BOOKED</span>}
-        </div>
-      </div>
-    );
-  };
-
-  const sumRevenue = forecast7.reduce((s, d) => s + d.revenue, 0);
-
-  return (
-    <div>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '18px', flexWrap: 'wrap', gap: '12px' }}>
-        <div>
-          <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>📅 Daily Booking Plan</h2>
-          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>Who to contact today · based on 53 historical client patterns</p>
-        </div>
-        <div style={{ display: 'flex', gap: '10px', alignItems: 'center', flexWrap: 'wrap' }}>
-          <label style={{ fontSize: '12px', fontWeight: 700 }}>TARGET DATE</label>
-          <input className="input" type="date" value={targetDate} onChange={e => setTargetDate(e.target.value)} style={{ fontWeight: 700 }} />
-          <input className="input" placeholder="Search client…" value={search} onChange={e => setSearch(e.target.value)} style={{ width: '160px' }} />
-        </div>
-      </div>
-
-      {/* ===== DASHBOARD ===== */}
-      <div style={{ background: colors.accent, color: 'white', borderRadius: '14px', padding: '20px 24px', marginBottom: '16px' }}>
-        <div style={{ fontSize: '12px', opacity: 0.8, textTransform: 'uppercase', letterSpacing: '0.5px', marginBottom: '2px' }}>Target date</div>
-        <div className="display-font" style={{ fontSize: '20px', fontWeight: 800, marginBottom: '14px' }}>{formatDateLabel(targetDate)}</div>
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(130px, 1fr))', gap: '14px' }}>
-          <StatMiniLight label="Total expected" value={toContactDue.length + toContactLikely.length + overdue.length + confirmed.length + contractsForDay.length + scheduledForDay.length + historicalSuggestions.length} />
-          <StatMiniLight label="✅ Confirmed" value={confirmed.length} />
-          <StatMiniLight label="📞 To contact" value={toContactDue.length + toContactLikely.length} highlight />
-          <StatMiniLight label="🔴 Overdue" value={overdue.length} />
-          <StatMiniLight label="⚠️ Conflicts" value={conflicts.length} />
-          <StatMiniLight label="💰 Est. revenue" value={`${(expectedRevenue + bookedRevenue).toFixed(0)} AED`} />
-        </div>
-      </div>
-
-      {recurringClients.length === 0 && (
-        <div style={{ background: '#FEF3C7', border: '2px solid #F59E0B', borderRadius: '10px', padding: '16px 20px', marginBottom: '14px' }}>
-          <div style={{ fontWeight: 700, color: '#78350F', marginBottom: '4px' }}>⚠️ No recurring client patterns loaded</div>
-          <div style={{ fontSize: '12px', color: '#7F1D1D' }}>
-            Run <strong>recurring_clients_setup.sql</strong> in your Supabase SQL Editor to seed the 53 known client patterns. Then reload this page.
-          </div>
-        </div>
-      )}
-
-      {/* ===== 🕐 HISTORICAL SUGGESTIONS — "Who booked past Sundays?" ===== */}
-      {historicalSuggestions.length > 0 && (
-        <div style={{ background: 'white', borderRadius: '12px', border: `2px solid #8B5CF6`, padding: '18px', marginBottom: '14px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', flexWrap: 'wrap', gap: '8px' }}>
-            <h3 className="display-font" style={{ margin: 0, fontSize: '17px', fontWeight: 700, color: '#6D28D9' }}>
-              🕐 Last 60 days — same day of week ({historicalSuggestions.length})
-            </h3>
-            <button className="btn btn-primary btn-sm" onClick={addAllHistorical} style={{ background: '#8B5CF6', borderColor: '#8B5CF6' }}>+ Add all</button>
-          </div>
-          <p style={{ fontSize: '12px', color: colors.ink + '99', margin: '0 0 12px' }}>
-            Every client who booked on at least one {new Date(targetDate + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long' })} in the last 60 days — including one-time bookings. Sorted by frequency (most frequent first). Confirm with the client, then click <strong>+ Add</strong>.
-          </p>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {historicalSuggestions.map(sug => {
-              const lastSeenD = new Date(sug.lastSeen + 'T12:00:00');
-              const lastSeenLabel = lastSeenD.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
-              return (
-                <div key={sug.clientName} style={{
-                  background: 'white',
-                  border: `1.5px solid ${colors.border}`,
-                  borderRadius: '10px',
-                  padding: '12px 14px',
-                  display: 'grid',
-                  gridTemplateColumns: 'minmax(170px, 1.4fr) minmax(100px, 0.8fr) minmax(130px, 1fr) minmax(80px, 0.6fr) auto',
-                  gap: '10px',
-                  alignItems: 'center',
-                }}>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                      <span style={{ fontSize: '14px', fontWeight: 700 }}>{sug.clientName}</span>
-                      <span style={{ fontSize: '9px', fontWeight: 800, padding: '2px 6px', borderRadius: '4px', background: '#EDE9FE', color: '#6D28D9', letterSpacing: '0.3px' }}>
-                        {sug.count}× in 60d
-                      </span>
-                    </div>
-                    <div style={{ fontSize: '11px', color: colors.ink + '99', marginTop: '2px' }}>
-                      {sug.location || '—'}
-                    </div>
-                    <div style={{ fontSize: '10px', color: colors.ink + '77', marginTop: '2px' }}>
-                      Last booked {lastSeenLabel} · avg {sug.avgRev.toFixed(0)} AED
-                    </div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Time</div>
-                    <div className="mono" style={{ fontSize: '13px', fontWeight: 600 }}>{sug.timing}</div>
-                    <div style={{ fontSize: '10px', color: colors.ink + '77' }}>{sug.timingPct}% match</div>
-                  </div>
-                  <div>
-                    <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Cleaner</div>
-                    <div style={{ fontSize: '13px', fontWeight: 600 }}>{sug.cleaner}</div>
-                    <div style={{ fontSize: '10px', color: colors.ink + '77' }}>{sug.cleanerPct}% match</div>
-                  </div>
-                  <div style={{ fontSize: '11px', color: colors.ink + '99' }}>
-                    {sug.rate} AED/hr{sug.withMaterials ? ' · w/mat' : ''}
-                    <div style={{ fontSize: '10px', color: colors.ink + '77' }}>{sug.paymentType}</div>
-                  </div>
-                  <button className="btn btn-sm" style={{ background: '#8B5CF6', color: 'white', borderColor: '#8B5CF6', fontSize: '11px', padding: '4px 10px' }} onClick={() => confirmHistoricalSuggestion(sug)}>
-                    + Add
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 📋 CONTRACTS DUE THIS DAY (future dates only — require manual review) ===== */}
-      {contractsForDay.length > 0 && (
-        <div style={{ background: 'white', borderRadius: '12px', border: `2px solid ${colors.accent}`, padding: '18px', marginBottom: '14px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '6px', flexWrap: 'wrap', gap: '8px' }}>
-            <h3 className="display-font" style={{ margin: 0, fontSize: '17px', fontWeight: 700, color: colors.accent }}>
-              📋 Contracts due this day ({contractsForDay.length}) — review before adding
-            </h3>
-            <button className="btn btn-primary btn-sm" onClick={addAllContracts}>+ Add all</button>
-          </div>
-          <p style={{ fontSize: '12px', color: colors.ink + '99', margin: '0 0 12px' }}>
-            These recurring contracts match this future date. Not auto-added — click <strong>+ Add</strong> on each one you want to confirm, or <strong>+ Add all</strong> if all look correct.
-          </p>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {contractsForDay.map(row => (
-              <div key={row.id} style={{
-                background: 'white',
-                border: `1.5px solid ${colors.border}`,
-                borderRadius: '10px',
-                padding: '12px 14px',
-                display: 'grid',
-                gridTemplateColumns: 'minmax(170px, 1.4fr) minmax(100px, 0.8fr) minmax(120px, 1fr) auto',
-                gap: '10px',
-                alignItems: 'center',
-              }}>
-                <div>
-                  <div style={{ fontSize: '14px', fontWeight: 700 }}>{row.clientName}</div>
-                  <div style={{ fontSize: '11px', color: colors.ink + '99', marginTop: '2px' }}>
-                    {row.pricePerHour} AED/hr · {row.withMaterials ? 'w/ materials' : 'no materials'} · {row.paymentType}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Time</div>
-                  <div className="mono" style={{ fontSize: '13px', fontWeight: 600 }}>{row.timing}</div>
-                </div>
-                <div>
-                  <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Cleaner</div>
-                  <div style={{ fontSize: '13px', fontWeight: 600 }}>{row.cleaner}</div>
-                </div>
-                <button className="btn btn-sm" style={{ background: colors.accent, color: 'white', borderColor: colors.accent, fontSize: '11px', padding: '4px 10px' }} onClick={() => confirmContract(row)}>
-                  + Add
-                </button>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 📌 BOOK LATER — PRE-SCHEDULED BOOKINGS (require manual review) ===== */}
-      {scheduledForDay.length > 0 && (
-        <div style={{ background: 'white', borderRadius: '12px', border: `2px solid ${colors.gold}`, padding: '18px', marginBottom: '14px' }}>
-          <h3 className="display-font" style={{ margin: '0 0 6px', fontSize: '17px', fontWeight: 700, color: '#78350F' }}>
-            📌 Book Later suggestions ({scheduledForDay.length}) — review before adding
-          </h3>
-          <p style={{ fontSize: '12px', color: colors.ink + '99', margin: '0 0 12px' }}>
-            These bookings were pre-scheduled via Book Later. They are NOT yet in the actual booking list — click <strong>Add to day</strong> to confirm each one.
-          </p>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {scheduledForDay.map(s => (
-              <div key={s.id} style={{
-                background: 'white',
-                border: `1.5px solid ${colors.border}`,
-                borderRadius: '10px',
-                padding: '12px 14px',
-                display: 'grid',
-                gridTemplateColumns: 'minmax(170px, 1.4fr) minmax(100px, 0.8fr) minmax(120px, 1fr) auto',
-                gap: '10px',
-                alignItems: 'center',
-              }}>
-                <div>
-                  <div style={{ fontSize: '14px', fontWeight: 700 }}>{s.clientName}</div>
-                  <div style={{ fontSize: '11px', color: colors.ink + '99', marginTop: '2px' }}>{s.location || '—'}</div>
-                </div>
-                <div>
-                  <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Time</div>
-                  <div className="mono" style={{ fontSize: '13px', fontWeight: 600 }}>{s.timing}</div>
-                </div>
-                <div>
-                  <div style={{ fontSize: '11px', color: colors.ink + '77', textTransform: 'uppercase', letterSpacing: '0.5px' }}>Cleaner</div>
-                  <div style={{ fontSize: '13px', fontWeight: 600 }}>{s.cleaner || '—'}</div>
-                </div>
-                <div style={{ display: 'flex', gap: '4px' }}>
-                  <button className="btn btn-sm" style={{ background: colors.accent, color: 'white', borderColor: colors.accent, fontSize: '11px', padding: '4px 10px' }} onClick={() => confirmScheduled(s)}>
-                    ✓ Add to day
-                  </button>
-                  <button className="btn btn-sm" style={{ fontSize: '11px', padding: '4px 10px' }} onClick={() => dismissScheduled(s)}>
-                    ✕ Dismiss
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 🔴 OVERDUE CLIENTS ===== */}
-      {overdue.length > 0 && (
-        <div style={{ background: 'white', borderRadius: '12px', border: `2px solid ${colors.rust}`, padding: '18px', marginBottom: '14px' }}>
-          <h3 className="display-font" style={{ margin: '0 0 10px', fontSize: '17px', fontWeight: 700, color: colors.rust }}>
-            🔴 Overdue — contact these first ({overdue.length})
-          </h3>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {overdue.map(r => <Row key={r.pattern.id} r={r} showContactBtn={true} />)}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 🟢 DUE TODAY — HIGH PRIORITY ===== */}
-      {toContactDue.length > 0 && (
-        <div style={{ background: 'white', borderRadius: '12px', border: `2px solid ${colors.accent}`, padding: '18px', marginBottom: '14px' }}>
-          <h3 className="display-font" style={{ margin: '0 0 10px', fontSize: '17px', fontWeight: 700, color: colors.accent }}>
-            🟢 Due today — high priority contact ({toContactDue.length})
-          </h3>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {toContactDue.map(r => <Row key={r.pattern.id} r={r} showContactBtn={true} />)}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 🟡 LIKELY DUE — MEDIUM PRIORITY ===== */}
-      {toContactLikely.length > 0 && (
-        <div style={{ background: 'white', borderRadius: '12px', border: `1.5px solid ${colors.gold}`, padding: '18px', marginBottom: '14px' }}>
-          <h3 className="display-font" style={{ margin: '0 0 10px', fontSize: '17px', fontWeight: 700, color: '#78350F' }}>
-            🟡 Likely due — consider contacting ({toContactLikely.length})
-          </h3>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {toContactLikely.map(r => <Row key={r.pattern.id} r={r} showContactBtn={true} />)}
-          </div>
-        </div>
-      )}
-
-      {/* ===== ✅ CONFIRMED BOOKINGS ===== */}
-      {confirmed.length > 0 && (
-        <div style={{ background: 'white', borderRadius: '12px', border: `1.5px solid ${colors.border}`, padding: '18px', marginBottom: '14px' }}>
-          <h3 className="display-font" style={{ margin: '0 0 10px', fontSize: '17px', fontWeight: 700 }}>
-            ✅ Confirmed bookings ({confirmed.length})
-          </h3>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {confirmed.map(r => <Row key={r.pattern.id} r={r} showContactBtn={false} />)}
-          </div>
-        </div>
-      )}
-
-      {/* ===== 7-DAY FORECAST ===== */}
-      <div style={{ background: 'white', borderRadius: '12px', border: `1.5px solid ${colors.border}`, padding: '18px', marginBottom: '14px' }}>
-        <h3 className="display-font" style={{ margin: '0 0 12px', fontSize: '17px', fontWeight: 700 }}>
-          📊 7-day forecast — total est. revenue: <span style={{ color: colors.accent }}>{sumRevenue.toFixed(0)} AED</span>
-        </h3>
-        <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
-            <thead>
-              <tr style={{ background: colors.soft, borderBottom: `2px solid ${colors.border}` }}>
-                <th style={{ padding: '8px 10px', textAlign: 'left' }}>Date</th>
-                <th style={{ padding: '8px 10px', textAlign: 'center' }}>Expected</th>
-                <th style={{ padding: '8px 10px', textAlign: 'center' }}>✅ Confirmed</th>
-                <th style={{ padding: '8px 10px', textAlign: 'center' }}>📞 To contact</th>
-                <th style={{ padding: '8px 10px', textAlign: 'center' }}>🔴 Overdue</th>
-                <th style={{ padding: '8px 10px', textAlign: 'right' }}>Est. revenue</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              {forecast7.map(d => (
-                <tr key={d.date} style={{ borderBottom: `1px solid ${colors.border}` }}>
-                  <td style={{ padding: '8px 10px', fontWeight: 600 }}>{d.label}</td>
-                  <td style={{ padding: '8px 10px', textAlign: 'center' }}>{d.expected + d.confirmed}</td>
-                  <td style={{ padding: '8px 10px', textAlign: 'center', color: colors.accent, fontWeight: 600 }}>{d.confirmed}</td>
-                  <td style={{ padding: '8px 10px', textAlign: 'center', color: colors.gold, fontWeight: 600 }}>{d.toContact}</td>
-                  <td style={{ padding: '8px 10px', textAlign: 'center', color: colors.rust, fontWeight: 600 }}>{d.overdue}</td>
-                  <td className="mono" style={{ padding: '8px 10px', textAlign: 'right', fontWeight: 600 }}>{d.revenue.toFixed(0)}</td>
-                  <td style={{ padding: '4px 10px' }}>
-                    <button className="btn btn-sm" style={{ fontSize: '11px', padding: '4px 8px' }} onClick={() => setTargetDate(d.date)}>
-                      Open →
-                    </button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      {/* ===== EXPLANATION / HELP ===== */}
-      <div style={{ background: colors.soft, borderRadius: '10px', padding: '14px 18px', fontSize: '12px', color: colors.ink + 'AA' }}>
-        <strong>How it works:</strong> This engine reads 53 historical client patterns and tells you who's due for a booking on the target date.
-        <br />• <strong>🟢 Due today</strong> = Strong historical pattern matches this date → contact now
-        <br />• <strong>🟡 Likely due</strong> = Pattern matches this day of week but weaker history → consider contacting
-        <br />• <strong>🔴 Overdue</strong> = Should have booked by now based on cadence → urgent follow-up
-        <br />• <strong>✅ Confirmed</strong> = Already in today's booking list
-        <br />• <strong>⚠️ Conflict</strong> = Suggested cleaner is already assigned at that time → pick an alternative
-      </div>
-    </div>
-  );
-}
-
-// Small stat tile for the Plan dashboard
-function StatMiniLight({ label, value, highlight }) {
-  return (
-    <div style={{
-      background: highlight ? 'rgba(255, 255, 255, 0.22)' : 'rgba(255, 255, 255, 0.1)',
-      borderRadius: '10px',
-      padding: '10px 14px',
-      border: highlight ? '1.5px solid rgba(255, 255, 255, 0.5)' : '1px solid rgba(255, 255, 255, 0.15)',
-    }}>
-      <div style={{ fontSize: '11px', opacity: 0.85, textTransform: 'uppercase', letterSpacing: '0.5px' }}>{label}</div>
-      <div className="display-font" style={{ fontSize: '22px', fontWeight: 800, marginTop: '2px' }}>{value}</div>
-    </div>
-  );
-}
-
-function DeploymentView({ byCleaner, CLEANERS, date, setDate, formatDate, colors, printPage }) {
-  // Navigate to previous/next day. Used by swipe + arrow keys + nav buttons.
-  const shiftDate = (days) => {
-    if (!setDate) return;
-    const d = new Date(date + 'T12:00:00');
-    d.setDate(d.getDate() + days);
-    setDate(d.toISOString().split('T')[0]);
-  };
-  // Swipe gesture: track touch start X and detect horizontal swipe on release.
-  const touchRef = React.useRef({ x: 0, y: 0, active: false });
-  const [swipeHint, setSwipeHint] = React.useState(0); // -1, 0, +1 for visual feedback
-  const onTouchStart = (e) => {
-    if (!e.touches || e.touches.length !== 1) return;
-    touchRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, active: true };
-  };
-  const onTouchMove = (e) => {
-    if (!touchRef.current.active || !e.touches || e.touches.length !== 1) return;
-    const dx = e.touches[0].clientX - touchRef.current.x;
-    const dy = e.touches[0].clientY - touchRef.current.y;
-    if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) {
-      setSwipeHint(dx > 0 ? -1 : 1);
-    }
-  };
-  const onTouchEnd = (e) => {
-    if (!touchRef.current.active) return;
-    const endX = (e.changedTouches && e.changedTouches[0] && e.changedTouches[0].clientX) || touchRef.current.x;
-    const endY = (e.changedTouches && e.changedTouches[0] && e.changedTouches[0].clientY) || touchRef.current.y;
-    const dx = endX - touchRef.current.x;
-    const dy = endY - touchRef.current.y;
-    touchRef.current.active = false;
-    setSwipeHint(0);
-    // Horizontal swipe threshold: 80 px, mostly horizontal
-    if (Math.abs(dx) > 80 && Math.abs(dx) > Math.abs(dy) * 1.5) {
-      shiftDate(dx > 0 ? -1 : 1); // right swipe → previous day
-    }
-  };
-  // Keyboard arrows (desktop): Left = prev day, Right = next day
-  React.useEffect(() => {
-    const onKey = (e) => {
-      // Ignore when typing in an input or focused form element
-      if (e.target && /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
-      if (e.key === 'ArrowLeft') shiftDate(-1);
-      else if (e.key === 'ArrowRight') shiftDate(1);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [date]);
+function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPage }) {
   // Build the list of cleaners to render as columns:
   //   1) First, cleaners from the known roster who have bookings today (keeps familiar order)
   //   2) Then, ANY extra cleaners found on bookings that aren't in the roster — this is the
@@ -5680,250 +3226,34 @@ function DeploymentView({ byCleaner, CLEANERS, date, setDate, formatDate, colors
   // the full roster. We also render a friendly "no bookings" message below.
   const hasAnyBookings = activeCleaners.length > 0;
   const displayCleaners = hasAnyBookings ? activeCleaners : CLEANERS;
-
-  // ===== TIME SLOT GROUPING =====
-  // Place each booking into one of 4 time slots based on its START time.
-  //  Slot 1: 07:00 – 11:00
-  //  Slot 2: 11:00 – 14:00
-  //  Slot 3: 14:00 – 17:00
-  //  Slot 4: 17:00 – midnight
-  const SLOTS = [
-    { num: 1, label: '7am – 11am',  minStart: 7 * 60,  maxStart: 11 * 60 },
-    { num: 2, label: '11am – 2pm',  minStart: 11 * 60, maxStart: 14 * 60 },
-    { num: 3, label: '2pm – 5pm',   minStart: 14 * 60, maxStart: 17 * 60 },
-    { num: 4, label: '5pm – 12am',  minStart: 17 * 60, maxStart: 24 * 60 },
-  ];
-  const slotForJob = (job) => {
-    const parsed = parseTimingToMinutes(job.timing);
-    if (!parsed) return 1; // fallback: morning slot
-    const start = parsed.start;
-    // early-morning (before 7) → slot 1; after midnight unlikely → slot 4
-    if (start < SLOTS[0].maxStart) return 1;
-    if (start < SLOTS[1].maxStart) return 2;
-    if (start < SLOTS[2].maxStart) return 3;
-    return 4;
-  };
-  // Build { cleaner: { 1: [jobs], 2: [jobs], 3: [jobs], 4: [jobs] } }
-  const bySlot = {};
-  displayCleaners.forEach(c => {
-    bySlot[c] = { 1: [], 2: [], 3: [], 4: [] };
-    (byCleaner[c] || []).forEach(j => {
-      bySlot[c][slotForJob(j)].push(j);
-    });
-    // Sort each slot by start time for readability
-    [1, 2, 3, 4].forEach(s => {
-      bySlot[c][s].sort((a, b) => {
-        const pa = parseTimingToMinutes(a.timing); const pb = parseTimingToMinutes(b.timing);
-        return (pa ? pa.start : 0) - (pb ? pb.start : 0);
-      });
-    });
-  });
-
-  // ===== DOUBLE-BOOKING DETECTION =====
-  // For each cleaner, find jobs whose intervals overlap another job of the SAME cleaner.
-  // Builds a Set of booking identifiers that are in conflict, and a per-cleaner list of
-  // conflict pairs for the warning banner.
-  // ONLY applies to TODAY + FUTURE dates — past days render clean (historical overlaps
-  // are not operational errors, just records of what happened).
-  const todayStr = new Date().toISOString().split('T')[0];
-  const detectConflicts = date >= todayStr;
-  const conflictedJobIds = new Set();
-  const conflictsByCleaner = {};
-  if (detectConflicts) displayCleaners.forEach(cleaner => {
-    const jobs = byCleaner[cleaner] || [];
-    const parsed = jobs.map(j => ({ job: j, interval: parseTimingToMinutes(j.timing) }));
-    for (let i = 0; i < parsed.length; i++) {
-      for (let k = i + 1; k < parsed.length; k++) {
-        const a = parsed[i], b = parsed[k];
-        if (!a.interval || !b.interval) continue;
-        // Don't flag the SAME booking appearing twice (shouldn't happen, defensive)
-        if (a.job.id && b.job.id && a.job.id === b.job.id) continue;
-        // Don't flag the SAME client at the SAME time (team of multiple cleaners on same job
-        // appears in different cleaner columns, but same cleaner column shouldn't have the
-        // same client twice. If it does, still flag — probably a duplicate entry).
-        if (intervalsOverlap(a.interval, b.interval)) {
-          const idA = a.job.id || `${cleaner}-${i}`;
-          const idB = b.job.id || `${cleaner}-${k}`;
-          conflictedJobIds.add(idA);
-          conflictedJobIds.add(idB);
-          if (!conflictsByCleaner[cleaner]) conflictsByCleaner[cleaner] = [];
-          conflictsByCleaner[cleaner].push({ a: a.job, b: b.job });
-        }
-      }
-    }
-  });
-  const totalConflicts = Object.values(conflictsByCleaner).reduce((s, arr) => s + arr.length, 0);
-  const isConflicted = (job, idx, cleaner) => conflictedJobIds.has(job.id || `${cleaner}-${idx}`);
+  const maxJobs = Math.max(1, ...displayCleaners.map(c => (byCleaner[c] || []).length));
 
   return (
     <div>
       <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
         <div>
           <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Deployment Schedule</h2>
-          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>Print-ready grid by cleaner · 4 time slots (morning / midday / afternoon / evening)</p>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>Print-ready grid by cleaner</p>
         </div>
         <button className="btn btn-primary" onClick={printPage}><Printer size={14} /> Print</button>
       </div>
-      {/* ===== DOUBLE-BOOKING WARNING BANNER ===== */}
-      {totalConflicts > 0 && (
-        <div className="no-print" style={{
-          background: '#FEE2E2',
-          border: '2px solid #DC2626',
-          borderRadius: '10px',
-          padding: '14px 18px',
-          marginBottom: '14px',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: '10px',
-        }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
-            <span style={{ fontSize: '22px' }}>🚨</span>
-            <div style={{ flex: 1, minWidth: '220px' }}>
-              <div className="display-font" style={{ fontSize: '17px', fontWeight: 800, color: '#991B1B' }}>
-                Double booking detected — {totalConflicts} conflict{totalConflicts > 1 ? 's' : ''} found
-              </div>
-              <div style={{ fontSize: '12px', color: '#7F1D1D', marginTop: '2px' }}>
-                One or more cleaners are assigned to overlapping jobs. Fix in the <strong>Bookings</strong> tab before deploying.
-              </div>
-            </div>
-          </div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
-            {Object.entries(conflictsByCleaner).map(([cleaner, pairs]) => (
-              <div key={cleaner} style={{
-                background: 'white',
-                border: '1px solid #FCA5A5',
-                borderRadius: '6px',
-                padding: '8px 12px',
-                fontSize: '12px',
-              }}>
-                <div style={{ fontWeight: 700, color: '#991B1B', marginBottom: '4px' }}>⚠️ {cleaner}</div>
-                {pairs.map((p, idx) => (
-                  <div key={idx} style={{ color: '#7F1D1D', paddingLeft: '12px' }}>
-                    • <strong>{p.a.clientName || '(unnamed)'}</strong> <span className="mono">{p.a.timing}</span> overlaps <strong>{p.b.clientName || '(unnamed)'}</strong> <span className="mono">{p.b.timing}</span>
-                  </div>
-                ))}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-      <div
-        style={{
-          background: 'white',
-          padding: '0',
-          borderRadius: '8px',
-          border: `2px solid ${colors.ink}`,
-          overflow: 'hidden',
-          transition: 'transform 0.15s ease',
-          transform: swipeHint ? `translateX(${swipeHint * -8}px)` : 'none',
-        }}
-        onTouchStart={onTouchStart}
-        onTouchMove={onTouchMove}
-        onTouchEnd={onTouchEnd}
-      >
-        <div style={{ background: colors.headerGreen, color: 'white', padding: '14px', fontSize: '20px', fontWeight: 700, fontFamily: 'Fraunces, serif', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px' }}>
-          <button
-            onClick={() => shiftDate(-1)}
-            title="Previous day (← arrow or swipe right)"
-            style={{ background: 'rgba(255,255,255,0.15)', border: '1.5px solid rgba(255,255,255,0.3)', color: 'white', padding: '6px 14px', borderRadius: '6px', fontSize: '16px', fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit' }}
-          >
-            ‹
-          </button>
-          <div style={{ textAlign: 'center', flex: 1 }}>Deployment — {formatDate(date)}</div>
-          <button
-            onClick={() => shiftDate(1)}
-            title="Next day (→ arrow or swipe left)"
-            style={{ background: 'rgba(255,255,255,0.15)', border: '1.5px solid rgba(255,255,255,0.3)', color: 'white', padding: '6px 14px', borderRadius: '6px', fontSize: '16px', fontWeight: 800, cursor: 'pointer', fontFamily: 'inherit' }}
-          >
-            ›
-          </button>
-        </div>
+      <div style={{ background: 'white', padding: '24px', borderRadius: '8px', border: `1px solid ${colors.border}` }}>
+        <div style={{ background: colors.headerGreen, color: 'white', textAlign: 'center', padding: '14px', fontSize: '20px', fontWeight: 700, fontFamily: 'Fraunces, serif', border: `2px solid ${colors.ink}`, borderBottom: 'none' }}>Deployment — {formatDate(date)}</div>
         <table className="grid-table">
-          <thead>
-            <tr>
-              <th className="display-font" style={{ width: '52px', background: colors.headerGreen, color: 'white', fontSize: '12px' }}>Slot</th>
-              {displayCleaners.map(c => <th key={c} className="display-font" style={{ fontSize: '16px', fontWeight: 700, padding: '12px 8px' }}>{c}</th>)}
-            </tr>
-          </thead>
+          <thead><tr>{displayCleaners.map(c => <th key={c} className="display-font">{c}</th>)}</tr></thead>
           <tbody>
-            {SLOTS.map(slot => (
-              <tr key={slot.num}>
-                {/* Left-edge slot label — big "1 / 2 / 3 / 4" with time range */}
-                <td style={{
-                  border: `1px solid ${colors.ink}`,
-                  background: colors.headerGreen,
-                  color: 'white',
-                  textAlign: 'center',
-                  verticalAlign: 'middle',
-                  padding: '8px 4px',
-                  minWidth: '48px',
-                }}>
-                  <div className="display-font" style={{ fontSize: '26px', fontWeight: 800, lineHeight: 1 }}>{slot.num}</div>
-                  <div style={{ fontSize: '9px', opacity: 0.9, marginTop: '4px', lineHeight: 1.2 }}>{slot.label}</div>
-                </td>
+            {Array.from({ length: maxJobs }).map((_, rowIdx) => (
+              <tr key={rowIdx}>
                 {displayCleaners.map(cleaner => {
-                  const jobs = bySlot[cleaner][slot.num] || [];
-                  if (jobs.length === 0) {
-                    return <td key={cleaner} className="deployment-cell" style={{ background: '#fafafa' }}></td>;
-                  }
-                  // Any job in this cell conflicted? Mark the whole cell with red outline
-                  const cellHasConflict = jobs.some((j, idx) => {
-                    const globalIdx = (byCleaner[cleaner] || []).indexOf(j);
-                    return isConflicted(j, globalIdx >= 0 ? globalIdx : idx, cleaner);
-                  });
+                  const job = (byCleaner[cleaner] || [])[rowIdx];
+                  if (!job) return <td key={cleaner} className="deployment-cell" style={{ background: '#fafafa' }}></td>;
                   return (
-                    <td key={cleaner} className="deployment-cell" style={{
-                      background: cellHasConflict ? '#FEE2E2' : '#F9FAFB',
-                      padding: '6px',
-                      outline: cellHasConflict ? '3px solid #DC2626' : 'none',
-                      outlineOffset: '-3px',
-                      position: 'relative',
-                      verticalAlign: 'top',
-                    }}>
-                      {jobs.map((job, idx) => {
-                        const globalIdx = (byCleaner[cleaner] || []).indexOf(job);
-                        const flagged = isConflicted(job, globalIdx >= 0 ? globalIdx : idx, cleaner);
-                        // Google-Calendar-style tile: full pastel background per client,
-                        // rounded corners, centered text, bold black for readability.
-                        // Font sizes bumped up for crisper reading at normal screen distance.
-                        const cc = clientColor(job.clientName);
-                        const payDot = job.paymentType === 'CASH' ? '#F59E0B' : '#2563EB';
-                        return (
-                          <div key={idx} style={{
-                            padding: '12px 11px 13px',
-                            marginBottom: idx < jobs.length - 1 ? '8px' : 0,
-                            background: flagged ? '#FEE2E2' : cc.bg,
-                            border: `1.5px solid ${flagged ? '#DC2626' : cc.border}`,
-                            borderRadius: '10px',
-                            textAlign: 'center',
-                            color: '#000',
-                          }}>
-                            {flagged && (
-                              <div style={{ fontSize: '11px', fontWeight: 800, color: '#991B1B', marginBottom: '4px', letterSpacing: '0.3px' }}>
-                                🚨 CONFLICT
-                              </div>
-                            )}
-                            <div style={{ fontWeight: 800, fontSize: '15px', color: '#000000', lineHeight: 1.2 }}>
-                              {job.clientName}
-                            </div>
-                            <div style={{ fontSize: '12.5px', fontWeight: 600, color: '#1F2937', lineHeight: 1.4, marginTop: '5px' }}>
-                              {job.location}
-                            </div>
-                            {job.withMaterials && (
-                              <div style={{ display: 'inline-block', marginTop: '7px', fontSize: '11.5px', fontWeight: 700, color: '#000000', background: 'rgba(255,255,255,0.85)', padding: '3px 11px', borderRadius: '10px', border: `1px solid ${cc.border}` }}>
-                                w/ materials
-                              </div>
-                            )}
-                            <div className="mono" style={{ fontSize: '15px', fontWeight: 800, color: '#000000', marginTop: '7px', letterSpacing: '0.3px' }}>
-                              {job.timing}
-                            </div>
-                            <div className="mono" style={{ fontSize: '12.5px', fontWeight: 700, color: '#000000', marginTop: '5px', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px' }}>
-                              <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: payDot, display: 'inline-block' }}></span>
-                              ({job.total.toFixed(0)} AED/{job.paymentType === 'CASH' ? 'C' : 'O'})
-                            </div>
-                          </div>
-                        );
-                      })}
+                    <td key={cleaner} className="deployment-cell" style={{ background: job.withMaterials ? colors.cellMaterials : 'white' }}>
+                      <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '3px' }}>{job.clientName}</div>
+                      <div style={{ fontSize: '11px', lineHeight: '1.4' }}>{job.location}</div>
+                      {job.withMaterials && <div style={{ fontSize: '10px', color: colors.accent, fontWeight: 700, marginTop: '3px' }}>w/ materials</div>}
+                      <div className="mono" style={{ fontSize: '12px', fontWeight: 600, marginTop: '4px' }}>{job.timing}</div>
+                      <div className="mono" style={{ fontSize: '12px', fontWeight: 700, color: colors.priceRed, marginTop: '3px' }}>({job.total.toFixed(0)} AED/{job.paymentType === 'CASH' ? 'C' : 'O'})</div>
                     </td>
                   );
                 })}
@@ -5939,55 +3269,30 @@ function DeploymentView({ byCleaner, CLEANERS, date, setDate, formatDate, colors
             <div style={{ fontSize: '12px' }}>Add bookings in the <strong>Bookings</strong> tab, then they&apos;ll appear here grouped by cleaner.</div>
           </div>
         )}
-        <div style={{ marginTop: '16px', fontSize: '11px', color: colors.ink + '99', display: 'flex', gap: '20px', flexWrap: 'wrap' }}>
-          <span>🎨 Each client has a unique color — same client across cleaners = same color (team jobs easy to spot)</span>
-          <span><span style={{ display: 'inline-block', padding: '1px 6px', background: colors.cellMaterials, color: colors.accent, fontSize: '10px', fontWeight: 800, borderRadius: '3px' }}>w/ materials</span> badge marks jobs with materials</span>
+        <div style={{ marginTop: '16px', fontSize: '11px', color: colors.ink + '99', display: 'flex', gap: '20px' }}>
+          <span><span style={{ display: 'inline-block', width: '12px', height: '12px', background: colors.cellMaterials, marginRight: '4px', verticalAlign: 'middle', border: '1px solid #ccc' }}></span> With materials</span>
           <span>O = Online · C = Cash</span>
-          <span><strong>1</strong> 7am–11am · <strong>2</strong> 11am–2pm · <strong>3</strong> 2pm–5pm · <strong>4</strong> 5pm–12am</span>
         </div>
       </div>
     </div>
   );
 }
 
-function ReportView({ bookingsWithCalc, date, formatDate, colors, totalRevenue, totalHours, cashTotal, onlineTotal, printPage, exportCSV, exportDailyReportExcel }) {
+function ReportView({ bookingsWithCalc, date, formatDate, colors, totalRevenue, totalHours, cashTotal, onlineTotal, printPage, exportCSV, exportDailyReportExcel, isAdminMode }) {
   const dayNum = new Date(date).getDate();
   const paidTotal = bookingsWithCalc.filter(b => b.paymentStatus === 'PAID').reduce((s, b) => s + b.total, 0);
   const pendingTotal = bookingsWithCalc.filter(b => b.paymentStatus !== 'PAID' && b.paymentStatus !== 'CANCELLED').reduce((s, b) => s + b.total, 0);
-  // Range export state — when either is set, the Excel button exports the range
-  const [rangeFrom, setRangeFrom] = React.useState('');
-  const [rangeTo, setRangeTo] = React.useState('');
-  const hasRange = !!(rangeFrom || rangeTo);
 
   return (
     <div>
-      <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
+      <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
         <div>
           <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Daily Report</h2>
-          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>End-of-day summary · exports current day OR a date range</p>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>End-of-day summary</p>
         </div>
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-          {/* Date range picker for the Excel export */}
-          <div style={{ display: 'flex', alignItems: 'center', gap: '6px', padding: '6px 10px', background: hasRange ? (colors.accentLight || '#F0F8F4') : 'white', border: `1.5px solid ${hasRange ? colors.accent : colors.border}`, borderRadius: '8px' }}>
-            <CalendarDays size={14} style={{ color: colors.ink + '99' }} />
-            <label style={{ fontSize: '11px', fontWeight: 700, color: colors.ink + '99', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Range:</label>
-            <input type="date" value={rangeFrom} onChange={e => setRangeFrom(e.target.value)} style={{ padding: '4px 6px', fontSize: '12px', border: `1px solid ${colors.border}`, borderRadius: '5px' }} />
-            <span style={{ fontSize: '12px', color: colors.ink + '77' }}>→</span>
-            <input type="date" value={rangeTo} onChange={e => setRangeTo(e.target.value)} style={{ padding: '4px 6px', fontSize: '12px', border: `1px solid ${colors.border}`, borderRadius: '5px' }} />
-            {hasRange && (
-              <button onClick={() => { setRangeFrom(''); setRangeTo(''); }} title="Clear range (export current day only)" style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: colors.ink + '99', padding: '2px' }}>
-                <X size={12} />
-              </button>
-            )}
-          </div>
-          <button className="btn" onClick={exportCSV}><Download size={14} /> CSV</button>
-          <button
-            className="btn btn-primary"
-            onClick={() => exportDailyReportExcel({ dateFrom: rangeFrom, dateTo: rangeTo })}
-            title={hasRange ? `Export days from ${rangeFrom || 'start'} to ${rangeTo || 'today'}` : 'Export the current day only'}
-          >
-            <FileSpreadsheet size={14} /> Excel {hasRange ? '(range)' : ''}
-          </button>
+        <div style={{ display: 'flex', gap: '8px' }}>
+          {!isAdminMode && <button className="btn" onClick={exportCSV}><Download size={14} /> CSV</button>}
+          {!isAdminMode && <button className="btn btn-primary" onClick={exportDailyReportExcel}><FileSpreadsheet size={14} /> Excel</button>}
           <button className="btn" onClick={printPage}><Printer size={14} /> Print</button>
         </div>
       </div>
@@ -6172,86 +3477,95 @@ function DriverView({ bookingsWithCalc, date, formatDate, colors, cleanerHomes, 
   //   RETURN   = return cleaner home / to office at end of day (one per cleaner)
   // This matches the user's workflow: she wants to see "collect Zainab from Sudhi Dental"
   // as its own line, not just as a subtle "From:" note on the next drop.
-  // ========================================================================
-  // SIMPLIFIED DRIVER SCHEDULE — drops only, grouped by time slot,
-  // nearest-first within each slot.
-  //
-  // Rules (per Yousef, Nov 2026):
-  //   1. No pickup / collect / return rows. Just drops.
-  //   2. Group drops by appointment start time (8:00, 8:30, 9:00…).
-  //   3. Within a time slot: driver visits the nearest client first,
-  //      then the next-nearest from there, and so on.
-  //   4. The first drop of the day is nearest to OFFICE.
-  //   5. Car holds 4 cleaners — flag time slots that exceed it.
-  // ========================================================================
-  const CAR_CAPACITY = 4;
+  const runEvents = [];
+  const allCleanersWithJobs = Object.keys(cleanerBookings).filter(c => cleanerBookings[c].length > 0);
+  allCleanersWithJobs.forEach(cleaner => {
+    const jobs = cleanerBookings[cleaner].sort((a, b) => parseStartTime(a.timing) - parseStartTime(b.timing));
+    if (jobs.length === 0) return;
+    jobs.forEach((job, idx) => {
+      const jobStart = parseStartTime(job.timing);
+      const prevJob = idx > 0 ? jobs[idx - 1] : null;
+      const prevJobEnd = prevJob ? parseEndTime(prevJob.timing) : null;
 
-  // Collect all drops (one per booking). Each is a sortable event.
-  const allDrops = sorted.map(b => ({
-    time: parseStartTime(b.timing),
-    timeLabel: b.timing.split('-')[0] || b.timing,
-    endTimeLabel: b.timing.split('-')[1] || '',
-    timing: b.timing,
-    cleaner: b.cleaner,
-    clientName: b.clientName,
-    location: b.location,
-    phone: b.phone,
-    bookingId: b.id,
-    lat: b.lat,
-    lng: b.lng,
-  }));
-
-  // Group by time-slot (rounded to the booking-start hour/half-hour)
-  const slotsMap = {};
-  allDrops.forEach(d => {
-    const key = d.timeLabel; // '8', '8:30', '9' etc. — exact as user booked it
-    if (!slotsMap[key]) slotsMap[key] = { timeLabel: key, timeValue: d.time, drops: [] };
-    slotsMap[key].drops.push(d);
-  });
-  const timeSlots = Object.values(slotsMap).sort((a, b) => a.timeValue - b.timeValue);
-
-  // Order drops inside each slot by nearest-neighbour, starting from
-  // "current position" (office for slot 1, or the last drop of the previous slot).
-  let currentLat = officeAddress?.lat ?? null;
-  let currentLng = officeAddress?.lng ?? null;
-  let currentLabel = 'office';
-  let dropCounter = 0;
-
-  const orderedSlots = timeSlots.map(slot => {
-    const remaining = [...slot.drops];
-    const ordered = [];
-    while (remaining.length > 0) {
-      // Find the nearest to current position among remaining drops
-      let bestIdx = 0;
-      let bestDist = Infinity;
-      remaining.forEach((d, i) => {
-        if (d.lat != null && d.lng != null && currentLat != null && currentLng != null) {
-          const dist = haversineKm(currentLat, currentLng, d.lat, d.lng);
-          if (dist < bestDist) { bestDist = dist; bestIdx = i; }
-        } else if (bestDist === Infinity) {
-          // If no GPS on anyone, just keep whatever order they came in
-          bestIdx = 0;
-        }
-      });
-      const chosen = remaining.splice(bestIdx, 1)[0];
-      dropCounter++;
-      chosen.order = dropCounter;
-      chosen.distanceFromPrev = (currentLat != null && chosen.lat != null)
-        ? haversineKm(currentLat, currentLng, chosen.lat, chosen.lng)
-        : null;
-      chosen.distanceFromLabel = currentLabel;
-      ordered.push(chosen);
-      if (chosen.lat != null && chosen.lng != null) {
-        currentLat = chosen.lat;
-        currentLng = chosen.lng;
-        currentLabel = `drop ${chosen.order}`;
+      // === Step 1: Pickup or Collect BEFORE this drop ===
+      if (idx === 0) {
+        // First job of the day: PICKUP from home or office
+        const useHome = job.pickupType === 'HOME';
+        runEvents.push({
+          type: 'PICKUP',
+          time: jobStart - 0.001, // just before the drop at same time
+          timeLabel: job.timing.split('-')[0] || job.timing,
+          cleaner,
+          fromLabel: useHome ? `${cleaner}'s home` : 'Office',
+          fromAddress: useHome ? (cleanerHomes[cleaner]?.address || `${cleaner}'s home address (not set)`) : officeAddress.address,
+          fromLat: useHome ? cleanerHomes[cleaner]?.lat : officeAddress?.lat,
+          fromLng: useHome ? cleanerHomes[cleaner]?.lng : officeAddress?.lng,
+          bookingId: job.id,
+          lat: useHome ? cleanerHomes[cleaner]?.lat : officeAddress?.lat,
+          lng: useHome ? cleanerHomes[cleaner]?.lng : officeAddress?.lng,
+          location: useHome ? (cleanerHomes[cleaner]?.address || 'Home') : officeAddress.address,
+          phone: '',
+        });
+      } else {
+        // Subsequent job: COLLECT from the previous job's location
+        runEvents.push({
+          type: 'COLLECT',
+          time: prevJobEnd, // collect at end of previous job
+          timeLabel: prevJob.timing.split('-')[1] || '',
+          cleaner,
+          fromClient: prevJob.clientName,
+          fromLabel: `${cleaner} from ${prevJob.clientName}`,
+          fromAddress: prevJob.location,
+          fromLat: prevJob.lat,
+          fromLng: prevJob.lng,
+          bookingId: prevJob.id,
+          lat: prevJob.lat,
+          lng: prevJob.lng,
+          location: prevJob.location,
+          phone: prevJob.phone,
+        });
       }
-    }
-    return { ...slot, drops: ordered, overCapacity: ordered.length > CAR_CAPACITY };
-  });
 
-  // Flat list (used elsewhere e.g. for the "N stops" header)
-  const runEvents = orderedSlots.flatMap(s => s.drops);
+      // === Step 2: DROP at this job location ===
+      runEvents.push({
+        type: 'DROP',
+        time: jobStart,
+        timeLabel: job.timing.split('-')[0] || job.timing,
+        cleaner,
+        clientName: job.clientName,
+        location: job.location,
+        phone: job.phone,
+        originLabel: idx === 0
+          ? (job.pickupType === 'HOME' ? `${cleaner}'s home` : 'Office')
+          : `${cleaner} from ${jobs[idx - 1].clientName}`,
+        originAddress: idx === 0
+          ? (job.pickupType === 'HOME' ? (cleanerHomes[cleaner]?.address || '') : officeAddress.address)
+          : jobs[idx - 1].location,
+        bookingId: job.id,
+        lat: job.lat,
+        lng: job.lng,
+      });
+    });
+
+    // === Step 3: End-of-day RETURN pickup from last job ===
+    const lastJob = jobs[jobs.length - 1];
+    runEvents.push({
+      type: 'RETURN',
+      time: parseEndTime(lastJob.timing) + 0.001,
+      timeLabel: lastJob.timing.split('-')[1] || '',
+      cleaner,
+      fromClient: lastJob.clientName,
+      fromLabel: `${cleaner} from ${lastJob.clientName}`,
+      fromAddress: lastJob.location,
+      clientName: lastJob.clientName, // for backwards compat with existing UI
+      location: lastJob.location,
+      phone: lastJob.phone,
+      bookingId: lastJob.id,
+      lat: lastJob.lat,
+      lng: lastJob.lng,
+    });
+  });
+  runEvents.sort((a, b) => a.time - b.time);
 
   const formatTime = (t) => {
     const h = Math.floor(t);
@@ -6412,14 +3726,13 @@ function DriverView({ bookingsWithCalc, date, formatDate, colors, cleanerHomes, 
 
   const cleanersWithBookings = [...new Set(bookingsWithCalc.map(b => b.cleaner))];
   const bookingsWithoutCoords = bookingsWithCalc.filter(b => b.location && (!b.lat || !b.lng)).length;
-  const overCapacitySlots = orderedSlots.filter(s => s.overCapacity).length;
 
   return (
     <div>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
         <div>
           <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Driver Schedule</h2>
-          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>{formatDate(date)} · {runEvents.length} drop{runEvents.length !== 1 ? 's' : ''} · {orderedSlots.length} time slot{orderedSlots.length !== 1 ? 's' : ''}</p>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>{formatDate(date)} · {runEvents.length} stops</p>
         </div>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
           <button className="btn" onClick={() => setShowSetup(true)}>
@@ -6444,29 +3757,6 @@ function DriverView({ bookingsWithCalc, date, formatDate, colors, cleanerHomes, 
 
       {/* Driver's shareable link — the driver bookmarks this on his phone and taps it each day */}
       <DriverLinkBox companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} />
-
-      {/* Car capacity info strip */}
-      {bookingsWithCalc.length > 0 && (
-        <div style={{
-          background: 'white',
-          border: `1px solid ${colors.border}`,
-          borderRadius: '10px',
-          padding: '10px 14px',
-          marginBottom: '16px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: '10px',
-          flexWrap: 'wrap',
-          fontSize: '13px'
-        }}>
-          <span style={{ fontSize: '20px' }}>🚗</span>
-          <span style={{ fontWeight: 700 }}>Car capacity: {CAR_CAPACITY} cleaners</span>
-          <span style={{ color: colors.ink + '99', fontSize: '12px' }}>
-            · Within each time slot, the driver visits the nearest client first.
-            {overCapacitySlots > 0 && <span style={{ color: '#DC2626', fontWeight: 700 }}> {overCapacitySlots} slot{overCapacitySlots > 1 ? 's' : ''} exceed{overCapacitySlots > 1 ? '' : 's'} capacity ⚠️</span>}
-          </span>
-        </div>
-      )}
 
       {bookingsWithCalc.length === 0 ? (
         <div style={{ background: 'white', borderRadius: '12px', border: `1px dashed ${colors.border}`, padding: '60px 20px', textAlign: 'center', color: colors.ink + '99' }}>
@@ -6502,171 +3792,112 @@ function DriverView({ bookingsWithCalc, date, formatDate, colors, cleanerHomes, 
             )}
           </div>
 
-          {/* ============== DROP SEQUENCE (SIMPLE) ==============
-              Just the drops. Grouped by appointment time. Within each time
-              slot, the driver visits the nearest client first. No pickup /
-              collect / return clutter. Car capacity warning per slot. */}
+          {/* RUN LIST */}
           <div style={{ background: 'white', borderRadius: '12px', border: `1px solid ${colors.border}`, overflow: 'hidden' }}>
-            <div style={{ padding: '14px 16px', borderBottom: `1px solid ${colors.border}` }}>
-              <h3 className="display-font" style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>🚐 Drop sequence · nearest first</h3>
-              <div style={{ fontSize: '12px', color: colors.ink + '99', marginTop: '2px' }}>
-                Within each time slot, the driver visits the nearest client first, then the next-nearest, and so on.
-              </div>
+            <div style={{ padding: '12px 16px', borderBottom: `1px solid ${colors.border}` }}>
+              <h3 className="display-font" style={{ margin: 0, fontSize: '16px', fontWeight: 700 }}>🚐 Driver Run · sorted by time</h3>
             </div>
-            <div style={{ maxHeight: '700px', overflowY: 'auto' }}>
-              {orderedSlots.map(slot => {
-                const atCap = slot.drops.length <= CAR_CAPACITY;
+            <div style={{ maxHeight: '500px', overflowY: 'auto' }}>
+              {runEvents.map((event, idx) => {
+                const color = CLEANER_COLORS[event.cleaner] || '#0F4C3A';
+                // Visual styling for each of the 4 event types
+                const typeConfig = event.type === 'PICKUP'
+                  ? { badge: '🧍 PICKUP', bg: '#FEF3C7', badgeBg: '#F59E0B', badgeColor: 'white', rowBg: '#FFF8E7' }
+                  : event.type === 'COLLECT'
+                  ? { badge: '🔄 COLLECT', bg: '#FED7AA', badgeBg: '#D97706', badgeColor: 'white', rowBg: '#FFF4E6' }
+                  : event.type === 'RETURN'
+                  ? { badge: '🏠 RETURN', bg: '#E0E7FF', badgeBg: '#6366F1', badgeColor: 'white', rowBg: '#F0F0FF' }
+                  : { badge: '📍 DROP', bg: color, badgeBg: color, badgeColor: 'white', rowBg: 'white' };
+                // "From" and "To" labels per event type
+                const fromText = event.type === 'PICKUP' || event.type === 'COLLECT' || event.type === 'RETURN'
+                  ? event.fromLabel
+                  : event.originLabel;
+                const fromAddress = event.type === 'PICKUP' || event.type === 'COLLECT' || event.type === 'RETURN'
+                  ? event.fromAddress
+                  : event.originAddress;
+                const toText = event.type === 'DROP'
+                  ? event.clientName
+                  : event.type === 'RETURN'
+                  ? 'Office / home'
+                  : null; // PICKUP and COLLECT don't need "to" — the next DROP row shows it
+                // Navigation destination = where the driver is heading NOW
+                const navAddress = event.location;
+                const navLat = event.lat;
+                const navLng = event.lng;
                 return (
-                  <div key={slot.timeLabel} style={{ borderBottom: `3px solid ${colors.soft}` }}>
-                    {/* Time group header */}
+                  <div key={idx} style={{
+                    padding: '12px 16px',
+                    borderBottom: idx < runEvents.length - 1 ? `1px solid ${colors.border}` : 'none',
+                    display: 'flex',
+                    gap: '12px',
+                    alignItems: 'flex-start',
+                    background: typeConfig.rowBg
+                  }}>
                     <div style={{
-                      padding: '10px 16px',
-                      background: atCap ? '#FEFCE8' : '#FEE2E2',
+                      flexShrink: 0,
+                      width: '54px',
+                      textAlign: 'center',
+                      fontFamily: 'JetBrains Mono, monospace',
                       fontSize: '13px',
                       fontWeight: 700,
-                      color: atCap ? '#78350F' : '#991B1B',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '10px',
-                      borderBottom: `1px solid ${atCap ? '#FDE68A' : '#FCA5A5'}`
+                      color: colors.ink,
+                      paddingTop: '2px'
                     }}>
-                      <span>⏰ {slot.timeLabel} AM · {slot.drops.length} client{slot.drops.length > 1 ? 's' : ''}</span>
-                      <span style={{
-                        padding: '2px 10px',
-                        background: 'white',
-                        borderRadius: '12px',
-                        fontSize: '11px',
-                        fontWeight: 700,
-                        color: atCap ? '#059669' : '#DC2626'
-                      }}>
-                        {slot.drops.length} / {CAR_CAPACITY} in car {atCap ? '✓' : '⚠️'}
-                      </span>
+                      {event.timeLabel}
                     </div>
-
-                    {/* Capacity warning row */}
-                    {!atCap && (
-                      <div style={{
-                        padding: '10px 16px',
-                        background: '#FEF3C7',
-                        color: '#78350F',
-                        fontSize: '12px',
-                        fontWeight: 600,
-                        borderBottom: `1px dashed #F59E0B`,
-                        display: 'flex',
-                        alignItems: 'center',
-                        gap: '8px'
-                      }}>
-                        ⚠️ {slot.drops.length} clients at {slot.timeLabel} — car holds {CAR_CAPACITY}. Driver drops {CAR_CAPACITY} in nearest order, then comes back for the rest. Consider shifting {slot.drops.length - CAR_CAPACITY} client{slot.drops.length - CAR_CAPACITY > 1 ? 's' : ''} to a later slot.
-                      </div>
-                    )}
-
-                    {/* Drop rows */}
-                    {slot.drops.map((d, i) => {
-                      const color = CLEANER_COLORS[d.cleaner] || '#0F4C3A';
-                      const isFirstInSlot = i === 0;
-                      const hasGps = d.lat != null && d.lng != null;
-                      return (
-                        <div key={d.bookingId} style={{
-                          padding: '12px 16px',
-                          display: 'flex',
-                          gap: '12px',
-                          alignItems: 'center',
-                          borderBottom: i < slot.drops.length - 1 ? `1px solid ${colors.soft}` : 'none'
+                    <div style={{
+                      flexShrink: 0,
+                      width: '4px',
+                      borderRadius: '2px',
+                      background: color,
+                      alignSelf: 'stretch',
+                      minHeight: '40px'
+                    }}></div>
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '4px', flexWrap: 'wrap' }}>
+                        <span style={{
+                          padding: '2px 8px',
+                          borderRadius: '10px',
+                          background: typeConfig.badgeBg,
+                          color: typeConfig.badgeColor,
+                          fontSize: '10px',
+                          fontWeight: 700,
+                          textTransform: 'uppercase',
+                          letterSpacing: '0.03em'
                         }}>
-                          {/* Order number circle */}
-                          <div style={{
-                            flexShrink: 0,
-                            width: '32px',
-                            height: '32px',
-                            borderRadius: '50%',
-                            background: '#0F4C3A',
-                            color: 'white',
-                            display: 'flex',
-                            alignItems: 'center',
-                            justifyContent: 'center',
-                            fontWeight: 700,
-                            fontSize: '14px'
-                          }}>{d.order}</div>
-                          {/* Cleaner-colored stripe */}
-                          <div style={{
-                            flexShrink: 0,
-                            width: '4px',
-                            borderRadius: '2px',
-                            background: color,
-                            alignSelf: 'stretch',
-                            minHeight: '40px'
-                          }}></div>
-                          {/* Main content */}
-                          <div style={{ flex: 1, minWidth: 0 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '4px', flexWrap: 'wrap' }}>
-                              <span style={{
-                                padding: '2px 8px',
-                                borderRadius: '10px',
-                                background: color,
-                                color: 'white',
-                                fontSize: '11px',
-                                fontWeight: 700
-                              }}>🧍 {d.cleaner}</span>
-                              <span style={{ fontWeight: 700, fontSize: '15px', color: colors.ink }}>{d.clientName}</span>
-                              <span style={{ fontSize: '11px', color: colors.ink + '77', fontFamily: 'JetBrains Mono, monospace' }}>{d.timing}</span>
-                            </div>
-                            <div style={{ fontSize: '12px', color: colors.ink + '99' }}>
-                              📍 {d.location}
-                              {d.phone && <span> · <a href={`tel:${d.phone}`} style={{ color: colors.ink + '99', textDecoration: 'none' }}>{d.phone}</a></span>}
-                            </div>
-                          </div>
-                          {/* Right side: distance tag + maps button */}
-                          <div style={{
-                            flexShrink: 0,
-                            textAlign: 'right',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: '4px',
-                            alignItems: 'flex-end'
-                          }}>
-                            {isFirstInSlot && (
-                              <span style={{
-                                fontSize: '10px',
-                                color: '#059669',
-                                fontWeight: 700,
-                                letterSpacing: '0.02em'
-                              }}>NEAREST FIRST</span>
-                            )}
-                            {d.distanceFromPrev != null ? (
-                              <span style={{
-                                fontSize: '11px',
-                                fontWeight: 600,
-                                color: '#78350F',
-                                background: '#FEF3C7',
-                                padding: '3px 8px',
-                                borderRadius: '6px',
-                                whiteSpace: 'nowrap'
-                              }}>
-                                {d.distanceFromPrev.toFixed(1)} km from {d.distanceFromLabel}
-                              </span>
-                            ) : (
-                              <span style={{
-                                fontSize: '11px',
-                                fontWeight: 600,
-                                color: '#DC2626',
-                                background: '#FEE2E2',
-                                padding: '3px 8px',
-                                borderRadius: '6px',
-                                whiteSpace: 'nowrap'
-                              }}>⚠️ No GPS pin</span>
-                            )}
-                            <button className="btn btn-sm" style={{ padding: '4px 10px', fontSize: '11px' }} onClick={() => openInGoogleMaps(d.location, d.lat, d.lng)}>
-                              <Navigation size={11} /> Maps
-                            </button>
-                          </div>
+                          {typeConfig.badge}
+                        </span>
+                        <span style={{ fontWeight: 700, fontSize: '14px', color }}>{event.cleaner}</span>
+                      </div>
+                      {/* FROM line - where the cleaner is being collected from */}
+                      {fromText && (
+                        <div style={{ fontSize: '12px', color: colors.ink + '99', marginBottom: '3px' }}>
+                          From: <strong>{fromText}</strong>
+                          {fromAddress && fromAddress !== fromText && (
+                            <span style={{ color: colors.ink + '77' }}> · {fromAddress}</span>
+                          )}
                         </div>
-                      );
-                    })}
+                      )}
+                      {/* TO line - where the cleaner is being dropped off */}
+                      {toText && (
+                        <div style={{ fontWeight: 600, fontSize: '13px' }}>
+                          To: <strong>{toText}</strong>
+                        </div>
+                      )}
+                      <div style={{ fontSize: '12px', color: colors.ink + 'AA', margin: '2px 0' }}>{navAddress}</div>
+                      {event.phone && (
+                        <div style={{ fontSize: '11px', color: colors.ink + '99', display: 'inline-flex', alignItems: 'center', gap: '4px', marginRight: '10px' }}>
+                          <Phone size={11} /> <a href={`tel:${event.phone}`} style={{ color: colors.ink + '99', textDecoration: 'none' }}>{event.phone}</a>
+                        </div>
+                      )}
+                      <button className="btn btn-sm" style={{ marginTop: '4px', padding: '4px 8px', fontSize: '11px' }} onClick={() => openInGoogleMaps(navAddress, navLat, navLng)}>
+                        <Navigation size={11} /> Open in Maps
+                      </button>
+                    </div>
                   </div>
                 );
               })}
-              {orderedSlots.length === 0 && (
+              {runEvents.length === 0 && (
                 <div style={{ padding: '40px', textAlign: 'center', color: colors.ink + '66', fontSize: '13px' }}>
                   No stops yet. Add bookings to build the driver run.
                 </div>
@@ -6797,7 +4028,7 @@ function DriverSetupModal({ cleanerHomes, saveCleanerHomes, officeAddress, saveO
   );
 }
 
-function MonthlyView({ allBookings, CLEANERS, colors, exportMonthlyExcel }) {
+function MonthlyView({ allBookings, CLEANERS, colors, exportMonthlyExcel, isAdminMode }) {
   const now = new Date();
   const [year, setYear] = useState(now.getFullYear());
   const [month, setMonth] = useState(now.getMonth());
@@ -6854,7 +4085,7 @@ function MonthlyView({ allBookings, CLEANERS, colors, exportMonthlyExcel }) {
           <select className="select" value={year} onChange={e => setYear(parseInt(e.target.value))} style={{ width: 'auto' }}>
             {yearOptions.map(y => <option key={y} value={y}>{y}</option>)}
           </select>
-          {filtered.length > 0 && (
+          {filtered.length > 0 && !isAdminMode && (
             <button className="btn btn-primary" onClick={() => exportMonthlyExcel(year, month)}>
               <FileSpreadsheet size={14} /> Download {months[month]} Excel
             </button>
@@ -7730,82 +4961,7 @@ function InvoiceContent({ invoiceNumber, issueDate, client, companyInfo, lineIte
   );
 }
 
-// ===== CHANGE PASSWORD BOX (used inside SettingsView) =====
-function ChangePasswordBox({ companyInfo, saveCompanyInfo, colors }) {
-  const [current, setCurrent] = React.useState('');
-  const [next, setNext] = React.useState('');
-  const [next2, setNext2] = React.useState('');
-  const [msg, setMsg] = React.useState(null); // { type: 'error' | 'success', text }
-  const [busy, setBusy] = React.useState(false);
-
-  const change = async (e) => {
-    e?.preventDefault();
-    setMsg(null);
-    if (next.length < 4) { setMsg({ type: 'error', text: 'New password must be at least 4 characters' }); return; }
-    if (next !== next2) { setMsg({ type: 'error', text: 'New passwords don’t match' }); return; }
-    setBusy(true);
-    const curHash = await sha256Hex(current);
-    if (curHash !== companyInfo.appPasswordHash) {
-      setMsg({ type: 'error', text: 'Current password is wrong' });
-      setBusy(false);
-      return;
-    }
-    try {
-      const newHash = await sha256Hex(next);
-      await saveCompanyInfo({ ...companyInfo, appPasswordHash: newHash });
-      setMsg({ type: 'success', text: '✓ Password updated. Other devices will need the new password on next login.' });
-      setCurrent(''); setNext(''); setNext2('');
-    } catch (err) {
-      setMsg({ type: 'error', text: 'Could not save new password' });
-    }
-    setBusy(false);
-  };
-
-  return (
-    <div style={{ background: 'white', borderRadius: '12px', border: `1px solid ${colors.border}`, padding: '20px', marginBottom: '16px' }}>
-      <h3 className="display-font" style={{ margin: '0 0 4px', fontSize: '17px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
-        🔐 Change app password
-      </h3>
-      <p style={{ margin: '0 0 14px', fontSize: '12px', color: colors.ink + '99' }}>
-        Changes sync to every device. After changing, you'll need to log in again on each device.
-      </p>
-      <form onSubmit={change} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '10px' }}>
-        <div>
-          <label style={{ fontSize: '12px', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Current password</label>
-          <input type="password" className="input" value={current} onChange={e => setCurrent(e.target.value)} style={{ width: '100%' }} />
-        </div>
-        <div>
-          <label style={{ fontSize: '12px', fontWeight: 700, display: 'block', marginBottom: '4px' }}>New password</label>
-          <input type="password" className="input" value={next} onChange={e => setNext(e.target.value)} placeholder="At least 4 characters" style={{ width: '100%' }} />
-        </div>
-        <div>
-          <label style={{ fontSize: '12px', fontWeight: 700, display: 'block', marginBottom: '4px' }}>Confirm new password</label>
-          <input type="password" className="input" value={next2} onChange={e => setNext2(e.target.value)} style={{ width: '100%' }} />
-        </div>
-        <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-          <button type="submit" className="btn btn-primary" disabled={busy} style={{ width: '100%' }}>
-            {busy ? 'Saving…' : 'Update password'}
-          </button>
-        </div>
-      </form>
-      {msg && (
-        <div style={{
-          marginTop: '12px',
-          padding: '10px 14px',
-          background: msg.type === 'error' ? '#FEE2E2' : (colors.accentLight || '#F0F8F4'),
-          color: msg.type === 'error' ? '#991B1B' : colors.accent,
-          borderRadius: '8px',
-          fontSize: '13px',
-          fontWeight: 600,
-        }}>
-          {msg.text}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function SettingsView({ companyInfo, saveCompanyInfo, colors, cloudStatus, lastSync, bookings, savedDays, clients, contracts, cleanerHomes, officeAddress, expenses, setCloudStatus, setLastSync, smartSuggestionsOff, toggleSmartSuggestionsOff }) {
+function SettingsView({ companyInfo, saveCompanyInfo, colors, cloudStatus, lastSync, bookings, savedDays, clients, contracts, cleanerHomes, officeAddress, expenses, setCloudStatus, setLastSync }) {
   const [info, setInfo] = React.useState(companyInfo);
   const [savedMsg, setSavedMsg] = React.useState('');
   const [migrating, setMigrating] = React.useState(false);
@@ -7873,7 +5029,9 @@ function SettingsView({ companyInfo, saveCompanyInfo, colors, cloudStatus, lastS
       log('Pushing contracts...');
       if (contracts.length > 0) {
         const rows = contracts.map(c => ({
-          id: c.id, client_id: c.clientId, client_name: c.clientName, cleaner: c.cleaner,
+          id: c.id, client_id: c.clientId, client_name: c.clientName,
+          cleaner: c.cleaner,
+          cleaners: Array.isArray(c.cleaners) && c.cleaners.length > 0 ? c.cleaners : [c.cleaner].filter(Boolean),
           days_of_week: c.daysOfWeek || [], timing: c.timing || '',
           price_per_hour: c.pricePerHour || 25, with_materials: c.withMaterials || false,
           payment_type: c.paymentType || 'ONLINE', active: c.active !== false,
@@ -7978,37 +5136,6 @@ function SettingsView({ companyInfo, saveCompanyInfo, colors, cloudStatus, lastS
         <p style={{ margin: '12px 0 0', fontSize: '11px', color: colors.ink + '99', fontStyle: 'italic' }}>
           💡 First-time setup: Click "Push all local data to cloud" to upload your existing bookings, clients, contracts, expenses, and settings. After that, every change syncs automatically.
         </p>
-      </div>
-
-      {/* ===== CHANGE PASSWORD ===== */}
-      <ChangePasswordBox companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} />
-
-      {/* ===== SMART SUGGESTIONS TOGGLE (cloud-synced via companyInfo) ===== */}
-      <div style={{ background: 'white', borderRadius: '12px', border: `1px solid ${colors.border}`, padding: '20px', marginBottom: '16px' }}>
-        <h3 className="display-font" style={{ margin: '0 0 4px', fontSize: '17px', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '8px' }}>
-          ✨ Smart Suggestions
-        </h3>
-        <p style={{ margin: '0 0 14px', fontSize: '12px', color: colors.ink + '99' }}>
-          The Smart Day Builder analyzes your past bookings and suggests clients likely due today (based on their visit pattern). Turn it off if you prefer to add bookings manually. <strong>This setting syncs to all your devices via the cloud.</strong>
-        </p>
-        <label style={{ display: 'flex', alignItems: 'center', gap: '12px', cursor: 'pointer', padding: '10px 12px', background: smartSuggestionsOff ? '#FEE2E2' : (colors.accentLight || '#F0F8F4'), borderRadius: '8px', border: `1.5px solid ${smartSuggestionsOff ? colors.rust : colors.accent}` }}>
-          <input
-            type="checkbox"
-            checked={smartSuggestionsOff}
-            onChange={e => toggleSmartSuggestionsOff(e.target.checked)}
-            style={{ transform: 'scale(1.4)', cursor: 'pointer' }}
-          />
-          <div style={{ flex: 1 }}>
-            <div style={{ fontSize: '14px', fontWeight: 700, color: smartSuggestionsOff ? colors.rust : colors.accent }}>
-              {smartSuggestionsOff ? '❌ Smart Suggestions are OFF (all devices)' : '✅ Smart Suggestions are ON (all devices)'}
-            </div>
-            <div style={{ fontSize: '12px', color: colors.ink + 'AA', marginTop: '2px' }}>
-              {smartSuggestionsOff
-                ? 'Hidden on the Bookings tab for every device signed into this app. Untick to turn it back on everywhere.'
-                : 'Tick the box to hide the Smart Day Builder panel on every device signed into this app.'}
-            </div>
-          </div>
-        </label>
       </div>
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '16px' }}>
@@ -8172,32 +5299,6 @@ function LocationPickerModal({ title, initialLat, initialLng, initialAddress, on
           <button className="btn" onClick={useCurrentLocation}>
             <Navigation size={14} /> My location
           </button>
-          <button
-            className="btn"
-            style={{ background: '#25D366', borderColor: '#25D366', color: 'white' }}
-            title="Paste a Google Maps link copied to clipboard"
-            onClick={async () => {
-              try {
-                const text = await navigator.clipboard.readText();
-                if (!text) { alert('Clipboard is empty.\n\n1. Open Google Maps\n2. Share → Copy link\n3. Click this button again'); return; }
-                const parsed = parseLocationInput(text);
-                if (parsed.lat && parsed.lng) {
-                  setLat(parsed.lat); setLng(parsed.lng);
-                  if (parsed.address && !address) setAddress(parsed.address);
-                  if (mapInstanceRef.current && markerRef.current) {
-                    mapInstanceRef.current.setView([parsed.lat, parsed.lng], 17);
-                    markerRef.current.setLatLng([parsed.lat, parsed.lng]);
-                  }
-                } else if (parsed.isShortLink) {
-                  alert('⚠️ Short link — GPS not extracted. Open the link in Google Maps, long-press the pin, copy coordinates, then paste again.');
-                } else {
-                  alert('No GPS found in clipboard.');
-                }
-              } catch (err) { alert('Could not read clipboard.'); }
-            }}
-          >
-            📱 Paste map link
-          </button>
         </div>
         <div ref={mapRef} style={{ height: '400px', width: '100%', borderRadius: '8px', border: `1px solid ${colors.border}`, marginBottom: '10px' }}></div>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px', marginBottom: '14px' }}>
@@ -8217,7 +5318,7 @@ function LocationPickerModal({ title, initialLat, initialLng, initialAddress, on
   );
 }
 
-function ExpensesView({ expenses, saveExpenses, colors, totalRevenue, bookingsWithCalc, allBookings, payroll, savePayroll, PAYROLL_ROSTER, cleanerProfiles }) {
+function ExpensesView({ expenses, saveExpenses, colors, totalRevenue, bookingsWithCalc, allBookings, payroll, savePayroll, PAYROLL_ROSTER, cleanerProfiles, isAdminMode }) {
   const [editing, setEditing] = useState(null);
   const [filterMonth, setFilterMonth] = useState(new Date().getMonth());
   const [filterYear, setFilterYear] = useState(new Date().getFullYear());
@@ -8412,7 +5513,7 @@ function ExpensesView({ expenses, saveExpenses, colors, totalRevenue, bookingsWi
           <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>Track all business expenses · {expenses.length} total entries</p>
         </div>
         <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-          {filtered.length > 0 && <button className="btn" onClick={exportExpensesExcel}><FileSpreadsheet size={14} /> Excel</button>}
+          {filtered.length > 0 && !isAdminMode && <button className="btn" onClick={exportExpensesExcel}><FileSpreadsheet size={14} /> Excel</button>}
           <button className="btn btn-primary" onClick={startNew}><Plus size={14} /> New Expense</button>
         </div>
       </div>
@@ -9593,45 +6694,10 @@ function PayrollCardEditRow({ label, value, setValue, onCommit, suffix, colors }
 // ============ CLEANERS VIEW ============
 // A dedicated page for managing cleaner PROFILES (contact info, availability, skills, rate).
 // Uses PAYROLL_ROSTER + CLEANERS to build the initial list, then persists overrides in `cleanerProfiles`.
-function CleanersView({ cleanerProfiles, saveCleanerProfiles, CLEANERS, PAYROLL_ROSTER, colors, savedDays = {}, bookings = [], date, isAdminMode }) {
+function CleanersView({ cleanerProfiles, saveCleanerProfiles, CLEANERS, PAYROLL_ROSTER, colors }) {
   const [editingName, setEditingName] = useState(null);
   const [showAdd, setShowAdd] = useState(false);
   const [newCleanerName, setNewCleanerName] = useState('');
-  // Which month to compute absent days for (default: current month)
-  const now = new Date();
-  const [absentMonth, setAbsentMonth] = useState(now.getMonth());
-  const [absentYear, setAbsentYear] = useState(now.getFullYear());
-
-  // ===== ABSENT DAY CALCULATOR =====
-  // For a cleaner, counts the number of workdays in the chosen month where they have
-  // NO booking recorded. Saturday is treated as off for everyone (not an absence).
-  // Also excludes future days (only up to today).
-  const normalizeName = (s) => (s || '').trim().toLowerCase();
-  const countAbsentDays = (cleanerName) => {
-    const target = normalizeName(cleanerName);
-    const todayStr = new Date().toISOString().split('T')[0];
-    const daysInMonth = new Date(absentYear, absentMonth + 1, 0).getDate();
-    let absent = 0;
-    let workdays = 0;
-    let presentDays = 0;
-    for (let d = 1; d <= daysInMonth; d++) {
-      const dateObj = new Date(absentYear, absentMonth, d);
-      const dateStr = dateObj.toISOString().split('T')[0];
-      // Skip future days
-      if (dateStr > todayStr) continue;
-      // Saturday (day 6) is off for all staff
-      if (dateObj.getDay() === 6) continue;
-      workdays++;
-      // Gather bookings for this day (from saved days OR current in-memory if it's today)
-      const dayBookings = dateStr === date
-        ? bookings
-        : ((savedDays[dateStr] || {}).bookings || []);
-      const hasWorked = dayBookings.some(b => normalizeName(b.cleaner) === target);
-      if (hasWorked) presentDays++;
-      else absent++;
-    }
-    return { absent, workdays, presentDays };
-  };
 
   // Build the roster: PAYROLL_ROSTER first, then any CLEANERS not already in it (deduped)
   const baseNames = [...(PAYROLL_ROSTER || []).map(p => p.name), ...(CLEANERS || [])];
@@ -9646,13 +6712,11 @@ function CleanersView({ cleanerProfiles, saveCleanerProfiles, CLEANERS, PAYROLL_
     return {
       phone: profile.phone || '',
       status: profile.status || 'Available',
-      // Default working days: Sunday through Friday (Saturday off)
-      workingDays: profile.workingDays || [true, true, true, true, true, true, false],
+      workingDays: profile.workingDays || [true, true, true, true, true, true, true], // S M T W T F S
       hoursStart: profile.hoursStart || '0:00',
       hoursEnd: profile.hoursEnd || '24:00',
       skills: profile.skills || '',
       areas: profile.areas || '',
-      notes: profile.notes || '',
       ratePerHour: profile.ratePerHour ?? 20,
       salaryPerMonth: profile.salaryPerMonth ?? (rosterEntry?.defaultSalary || 1800),
       role: profile.role || rosterEntry?.role || 'Cleaner',
@@ -9686,20 +6750,11 @@ function CleanersView({ cleanerProfiles, saveCleanerProfiles, CLEANERS, PAYROLL_
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
         <div>
           <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Cleaners</h2>
-          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>Availability, skills, hours, payroll & monthly attendance (Saturdays = off)</p>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>Availability, skills, working hours & payroll basis</p>
         </div>
-        <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
-          {/* Month selector for the Absent column */}
-          <select className="select" value={absentMonth} onChange={e => setAbsentMonth(Number(e.target.value))} style={{ fontSize: '13px', padding: '6px 8px' }}>
-            {['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'].map((m, i) => <option key={m} value={i}>{m}</option>)}
-          </select>
-          <select className="select" value={absentYear} onChange={e => setAbsentYear(Number(e.target.value))} style={{ fontSize: '13px', padding: '6px 8px' }}>
-            {[now.getFullYear() - 1, now.getFullYear(), now.getFullYear() + 1].map(y => <option key={y} value={y}>{y}</option>)}
-          </select>
-          {!isAdminMode && <button className="btn btn-primary" onClick={() => setShowAdd(true)}>
-            <Plus size={14} /> Add Cleaner
-          </button>}
-        </div>
+        <button className="btn btn-primary" onClick={() => setShowAdd(true)}>
+          <Plus size={14} /> Add Cleaner
+        </button>
       </div>
 
       {showAdd && (
@@ -9724,8 +6779,6 @@ function CleanersView({ cleanerProfiles, saveCleanerProfiles, CLEANERS, PAYROLL_
                 <Th>Areas</Th>
                 <Th>Rate/hr</Th>
                 <Th>Salary/mo</Th>
-                <Th>Absent Days</Th>
-                <Th>Notes</Th>
                 <Th></Th>
               </tr>
             </thead>
@@ -9764,34 +6817,12 @@ function CleanersView({ cleanerProfiles, saveCleanerProfiles, CLEANERS, PAYROLL_
                     <Td className="mono">{Number(profile.ratePerHour).toFixed(2)}</Td>
                     <Td className="mono" style={{ fontWeight: 700, color: colors.accent }}>{Number(profile.salaryPerMonth).toFixed(2)}</Td>
                     <Td>
-                      {(() => {
-                        const stats = countAbsentDays(name);
-                        const isCurrentPeriod = absentMonth === now.getMonth() && absentYear === now.getFullYear();
-                        const absentColor = stats.absent === 0 ? colors.accent : stats.absent <= 2 ? colors.gold : colors.rust;
-                        return (
-                          <div style={{ fontSize: '12px' }}>
-                            <div style={{ fontWeight: 800, fontSize: '15px', color: absentColor }}>
-                              {stats.absent}<span style={{ fontSize: '11px', color: colors.ink + '77', fontWeight: 500 }}> / {stats.workdays}</span>
-                            </div>
-                            <div style={{ fontSize: '10px', color: colors.ink + '77' }}>
-                              {stats.presentDays} present {isCurrentPeriod ? '(so far)' : ''}
-                            </div>
-                          </div>
-                        );
-                      })()}
-                    </Td>
-                    <Td style={{ fontSize: '11px', maxWidth: '180px', color: colors.ink + 'CC', fontStyle: profile.notes ? 'normal' : 'italic' }}>
-                      {profile.notes || '—'}
-                    </Td>
-                    <Td>
-                      {!isAdminMode && (
-                        <div style={{ display: 'flex', gap: '3px' }}>
-                          <button className="btn btn-sm" onClick={() => setEditingName(name)} title="Edit cleaner"><Edit2 size={12} /></button>
-                          {!(PAYROLL_ROSTER || []).find(p => p.name === name) && !(CLEANERS || []).includes(name) && (
-                            <button className="btn btn-sm btn-danger" onClick={() => deleteCleaner(name)} title="Remove profile"><Trash2 size={12} /></button>
-                          )}
-                        </div>
-                      )}
+                      <div style={{ display: 'flex', gap: '3px' }}>
+                        <button className="btn btn-sm" onClick={() => setEditingName(name)} title="Edit cleaner"><Edit2 size={12} /></button>
+                        {!(PAYROLL_ROSTER || []).find(p => p.name === name) && !(CLEANERS || []).includes(name) && (
+                          <button className="btn btn-sm btn-danger" onClick={() => deleteCleaner(name)} title="Remove profile"><Trash2 size={12} /></button>
+                        )}
+                      </div>
                     </Td>
                   </tr>
                 );
@@ -9840,17 +6871,6 @@ function CleanerEditRow({ name, profile, onSave, onCancel, colors, dayLabels }) 
       <Td><input className="input" value={f.areas} onChange={e => setF({ ...f, areas: e.target.value })} placeholder="Reem, Khalifa City…" style={{ padding: '4px 6px', fontSize: '11px', width: '140px' }} /></Td>
       <Td><input className="input" type="number" step="0.5" value={f.ratePerHour} onChange={e => setF({ ...f, ratePerHour: Number(e.target.value) })} style={{ padding: '4px 6px', fontSize: '11px', width: '65px', fontFamily: 'monospace' }} /></Td>
       <Td><input className="input" type="number" value={f.salaryPerMonth} onChange={e => setF({ ...f, salaryPerMonth: Number(e.target.value) })} style={{ padding: '4px 6px', fontSize: '11px', width: '75px', fontFamily: 'monospace' }} /></Td>
-      <Td style={{ color: colors.ink + '77', fontSize: '10px', fontStyle: 'italic' }}>auto</Td>
-      <Td>
-        <textarea
-          className="input"
-          value={f.notes || ''}
-          onChange={e => setF({ ...f, notes: e.target.value })}
-          placeholder="Private notes about this cleaner…"
-          rows="2"
-          style={{ padding: '4px 6px', fontSize: '11px', width: '180px', resize: 'vertical' }}
-        />
-      </Td>
       <Td>
         <div style={{ display: 'flex', gap: '3px' }}>
           <button className="btn btn-primary btn-sm" onClick={() => onSave(f)} title="Save"><Check size={12} /></button>
@@ -10556,7 +7576,7 @@ function DriverSchedulePage({ slug, savedDays, bookings, date, companyInfo, clea
 // Shows the per-cleaner & driver bookmarkable URLs. One-tap share via WhatsApp.
 // URL slugs are stored per-cleaner (so they stay stable even if names change)
 // and in companyInfo for the driver's slug.
-function StaffLinksView({ allCleaners, cleanerProfiles, saveCleanerProfiles, companyInfo, saveCompanyInfo, colors }) {
+function StaffLinksView({ allCleaners, cleanerProfiles, saveCleanerProfiles, companyInfo, saveCompanyInfo, colors, isAdminMode }) {
   // Generate a random 4-char slug code (lowercase alphanumeric)
   const randCode = () => Math.random().toString(36).slice(2, 6);
 
@@ -10649,6 +7669,46 @@ function StaffLinksView({ allCleaners, cleanerProfiles, saveCleanerProfiles, com
         </ul>
       </div>
 
+      {/* ===== ADMIN LINK CARD =====
+          Send this to your assistant / admin. She gets full access to every
+          tab (bookings, deployment, invoices, expenses, everything) but cannot
+          download any Excel / CSV export of your data. */}
+      {!isAdminMode && (
+        <div style={{ background: 'white', border: `2px solid #3B82F6`, borderRadius: '12px', padding: '18px', marginBottom: '16px' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap', marginBottom: '10px' }}>
+            <div>
+              <div style={{ fontSize: '11px', color: '#1E40AF', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>🛡️ Admin / Assistant</div>
+              <div className="display-font" style={{ fontSize: '20px', fontWeight: 700, marginTop: '2px' }}>Admin Access Link</div>
+              <div style={{ fontSize: '12px', color: colors.ink + '99', marginTop: '4px' }}>
+                Full access to every tab. Data exports (Excel / CSV) are disabled — all other actions work normally.
+              </div>
+            </div>
+          </div>
+          <div className="mono" style={{ padding: '10px 12px', background: '#EFF6FF', borderRadius: '8px', fontSize: '12px', marginBottom: '10px', wordBreak: 'break-all', border: `1px solid #BFDBFE` }}>
+            {baseUrl}?admin
+          </div>
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            <button className="btn btn-sm" onClick={() => copyLink(`${baseUrl}?admin`, 'admin')} style={{ fontSize: '12px' }}>
+              {copiedFor === 'admin' ? '✓ Copied!' : '📋 Copy'}
+            </button>
+            <button className="btn btn-sm" onClick={() => openPreview(`${baseUrl}?admin`)} style={{ fontSize: '12px' }}>
+              👁 Preview
+            </button>
+            <button
+              className="btn btn-sm"
+              onClick={() => {
+                const message = `Hi! 👋\n\nHere's your admin access link for the ${companyInfo?.name || 'AR Cleaning Services'} ops app. Bookmark it — it gives you full access to:\n\n• Bookings\n• Deployment\n• Daily Report\n• Clients & Cleaners\n• Contracts\n• Earnings\n• Pending\n• Monthly Report\n• Driver schedule\n• Invoices\n• Expenses\n• Payroll\n• Settings\n\nNote: data exports (Excel / CSV downloads) are disabled on this link.\n\n${baseUrl}?admin\n\n— ${companyInfo?.name || 'AR Cleaning Services'}`;
+                const waUrl = `https://wa.me/?text=${encodeURIComponent(message)}`;
+                window.open(waUrl, '_blank');
+              }}
+              style={{ fontSize: '12px', background: '#25D366', color: 'white', borderColor: '#25D366' }}
+            >
+              <MessageCircle size={12} /> Send via WhatsApp
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Driver link card */}
       <div style={{ background: 'white', border: `1.5px solid ${colors.accent}`, borderRadius: '12px', padding: '18px', marginBottom: '16px' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap', marginBottom: '10px' }}>
@@ -10686,50 +7746,6 @@ function StaffLinksView({ allCleaners, cleanerProfiles, saveCleanerProfiles, com
           <div style={{ fontSize: '13px', color: colors.ink + '77' }}>No link generated yet. Click above to create one.</div>
         )}
       </div>
-
-      {/* Admin link card — admin URL that grants restricted access to 4 tabs */}
-      {(() => {
-        const adminUrl = `${baseUrl}?admin`;
-        const adminCopyKey = 'admin';
-        return (
-          <div style={{ background: 'white', border: `1.5px solid #3B82F6`, borderRadius: '12px', padding: '18px', marginBottom: '16px' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '12px', flexWrap: 'wrap', marginBottom: '10px' }}>
-              <div>
-                <div style={{ fontSize: '11px', color: '#1E40AF', textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 700 }}>👤 Admin / Office Assistant</div>
-                <div className="display-font" style={{ fontSize: '20px', fontWeight: 700, marginTop: '2px' }}>Admin Access Link</div>
-                <div style={{ fontSize: '12px', color: colors.ink + '99', marginTop: '6px', lineHeight: 1.5 }}>
-                  Sees <strong>5 tabs only</strong>: Bookings, 📅 Plan, Deployment, Cleaners (view-only), Clients (view-only).
-                  <br />Cannot: see earnings, edit past bookings, export, access settings, invoices, pending, payroll or driver routes.
-                </div>
-              </div>
-            </div>
-            <div className="mono" style={{ padding: '10px 12px', background: colors.soft, borderRadius: '8px', fontSize: '12px', marginBottom: '10px', wordBreak: 'break-all', border: `1px solid ${colors.border}` }}>
-              {adminUrl}
-            </div>
-            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-              <button className="btn btn-sm" onClick={() => copyLink(adminUrl, adminCopyKey)} style={{ fontSize: '12px' }}>
-                {copiedFor === adminCopyKey ? '✓ Copied!' : '📋 Copy'}
-              </button>
-              <button className="btn btn-sm" onClick={() => openPreview(adminUrl)} style={{ fontSize: '12px' }}>
-                👁 Preview
-              </button>
-              <button
-                className="btn btn-sm"
-                onClick={() => {
-                  const msg = `Hi, here's the admin access link to the booking system:\n\n${adminUrl}\n\nBookmark this link on your phone. You'll need the app password to open it.\n\nYou can:\n- Add bookings for today & future dates\n- See the Plan tab (suggested clients to call)\n- View the deployment schedule\n- View the cleaners list\n- View the clients list\n\nKeep this link and the password private.\n\n— ${companyInfo?.name || 'AR Cleaning Services'}`;
-                  window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank');
-                }}
-                style={{ fontSize: '12px', background: '#25D366', color: 'white', borderColor: '#25D366' }}
-              >
-                <MessageCircle size={12} /> Send via WhatsApp
-              </button>
-            </div>
-            <div style={{ marginTop: '10px', padding: '8px 10px', background: '#DBEAFE', border: '1px solid #93C5FD', borderRadius: '6px', fontSize: '11px', color: '#1E40AF' }}>
-              💡 Admin still needs the app <strong>password</strong> to log in. Share both the link and password separately for safety.
-            </div>
-          </div>
-        );
-      })()}
 
       {/* Per-cleaner cards */}
       <div style={{ fontSize: '12px', textTransform: 'uppercase', letterSpacing: '0.08em', color: colors.ink + '77', fontWeight: 700, margin: '20px 0 8px' }}>
@@ -10785,433 +7801,4 @@ function StaffLinksView({ allCleaners, cleanerProfiles, saveCleanerProfiles, com
     </div>
   );
 }
-// ============================================================================
-// ========== SMART DAY BUILDER COMPONENT =====================================
-// ============================================================================
-// Renders 3 sections on the Bookings tab:
-//   1. GREEN  — already-auto-added (contracts + pre-scheduled) — collapsible read-only
-//   2. DARK GREEN — smart suggestions (pattern-detected, editable per row)
-//   3. GOLD — reminders for tomorrow's pre-scheduled bookings (WhatsApp send)
-function SmartDayBuilder({ bookings, setBookings, date, formatDate, colors, clients, allCleaners, contracts, scheduledBookings, saveScheduledBookings, smartSuggestions, onDismiss, companyInfo }) {
-  const [autoExpanded, setAutoExpanded] = React.useState(false);
-  // Local state for the suggestion rows (so user can tick/untick + edit time/cleaner)
-  // Rebuilds when smartSuggestions changes (new day or new bookings)
-  const [rows, setRows] = React.useState([]);
-  React.useEffect(() => {
-    setRows(smartSuggestions.map(s => ({
-      ...s,
-      checked: true,
-      timeEdit: s.suggestedTime || '',
-      cleanerEdit: s.suggestedCleaner || (allCleaners[0] || ''),
-    })));
-  }, [smartSuggestions, allCleaners]);
 
-  // Figure out what's AUTO-ADDED today: contracts + scheduled for today
-  const todayDate = new Date(date + 'T12:00:00');
-  const todayWeekday = todayDate.getDay();
-  const autoContracts = contracts.filter(c => c.active && c.daysOfWeek.includes(todayWeekday));
-  const autoScheduled = scheduledBookings.filter(s => s.date === date && s.status !== 'cancelled');
-  const autoTotal = autoContracts.length + autoScheduled.length;
-
-  // Tomorrow's reminders (scheduled bookings for tomorrow that haven't been reminded yet)
-  const tomorrowStr = (() => {
-    const d = new Date(date + 'T12:00:00');
-    d.setDate(d.getDate() + 1);
-    return d.toISOString().slice(0, 10);
-  })();
-  const tomorrowReminders = scheduledBookings.filter(s =>
-    s.date === tomorrowStr && s.status !== 'cancelled' && s.reminderPref !== false
-  );
-
-  const toggleRow = (clientId) => {
-    setRows(rs => rs.map(r => r.clientId === clientId ? { ...r, checked: !r.checked } : r));
-  };
-  const updateRowField = (clientId, field, value) => {
-    setRows(rs => rs.map(r => r.clientId === clientId ? { ...r, [field]: value } : r));
-  };
-  const skipRow = (clientId) => {
-    setRows(rs => rs.filter(r => r.clientId !== clientId));
-  };
-
-  const addSelectedSuggestions = () => {
-    const toAdd = rows.filter(r => r.checked).map(r => ({
-      id: 'b_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      cleaner: r.cleanerEdit, timing: r.timeEdit, clientId: r.clientId,
-      clientName: r.clientName, location: r.location, phone: r.phone,
-      lat: r.lat, lng: r.lng, pickupType: r.pickupType || 'OFFICE',
-      pricePerHour: r.pricePerHour || 25, withMaterials: !!r.withMaterials,
-      paymentType: 'ONLINE', paymentStatus: 'PENDING', notes: '',
-    }));
-    if (toAdd.length === 0) return;
-    const cleaned = bookings.filter(b => b.clientName || b.location);
-    setBookings([...cleaned, ...toAdd]);
-    setRows([]); // clear suggestions after adding
-  };
-
-  const sendReminder = (sched) => {
-    const client = clients.find(c => c.id === sched.clientId);
-    const phone = sched.phone || client?.phone || '';
-    const niceDate = new Date(sched.date + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short' });
-    const msg = `Hello ${sched.clientName}! 👋\n\nReminder: your cleaning appointment is tomorrow (${niceDate}) at ${sched.timing}.\n\n📍 ${sched.location || 'at your address'}\n\nSee you then!\n\n— ${companyInfo?.name || 'AR Cleaning Services'}`;
-    let digits = String(phone).replace(/[^\d]/g, '');
-    if (digits.startsWith('00')) digits = digits.slice(2);
-    if (digits.startsWith('0')) digits = '971' + digits.slice(1);
-    if (!digits.startsWith('971') && digits.length <= 9) digits = '971' + digits;
-    const waUrl = digits ? `https://wa.me/${digits}?text=${encodeURIComponent(msg)}` : `https://wa.me/?text=${encodeURIComponent(msg)}`;
-    window.open(waUrl, '_blank');
-    // Mark reminder as sent
-    const next = scheduledBookings.map(s => s.id === sched.id ? { ...s, reminderSent: true } : s);
-    saveScheduledBookings(next);
-  };
-
-  const sendAllReminders = () => {
-    tomorrowReminders.filter(r => !r.reminderSent).forEach(r => sendReminder(r));
-  };
-
-  const selectedCount = rows.filter(r => r.checked).length;
-
-  // Nothing to show → hide the panel entirely
-  if (autoTotal === 0 && rows.length === 0 && tomorrowReminders.length === 0) {
-    return null;
-  }
-
-  return (
-    <div style={{ display: 'flex', flexDirection: 'column', gap: '16px', marginBottom: '20px' }}>
-
-      {/* ========== GREEN: AUTO-ADDED SECTION ========== */}
-      {autoTotal > 0 && (
-        <div style={{ background: 'linear-gradient(135deg, #DEF7E7 0%, #F0FDF4 100%)', border: '2px solid #16A34A', borderRadius: '12px', padding: '16px 22px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', cursor: 'pointer' }} onClick={() => setAutoExpanded(!autoExpanded)}>
-            <div>
-              <div className="display-font" style={{ fontSize: '18px', fontWeight: 800, color: '#15803D', display: 'flex', alignItems: 'center', gap: '10px' }}>
-                ✅ {autoTotal} jobs auto-added for today
-                <span style={{ background: '#16A34A', color: 'white', padding: '3px 10px', borderRadius: '20px', fontSize: '10px', fontWeight: 800, letterSpacing: '0.05em' }}>AUTO</span>
-              </div>
-              <div style={{ fontSize: '12px', color: '#166534', marginTop: '2px' }}>
-                {autoContracts.length} from contracts · {autoScheduled.length} pre-scheduled — already in Bookings, Deployment &amp; Driver
-              </div>
-            </div>
-            <div style={{ fontSize: '18px', color: '#16A34A', transform: autoExpanded ? 'rotate(0)' : 'rotate(-90deg)', transition: 'transform 0.2s' }}>▼</div>
-          </div>
-          {autoExpanded && (
-            <div style={{ marginTop: '14px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-              {autoContracts.map(c => (
-                <div key={c.id} style={{ display: 'grid', gridTemplateColumns: '24px 1fr auto auto auto', gap: '12px', padding: '10px 14px', background: 'white', borderRadius: '8px', border: '1px solid #BBF7D0', alignItems: 'center' }}>
-                  <div style={{ color: '#16A34A', fontWeight: 800 }}>✓</div>
-                  <div><strong style={{ fontSize: '14px' }}>{c.clientName}</strong></div>
-                  <span style={{ fontSize: '10px', padding: '2px 7px', borderRadius: '10px', fontWeight: 800, background: '#0F4C3A', color: 'white', textTransform: 'uppercase' }}>Contract</span>
-                  <span className="mono" style={{ fontWeight: 700, fontSize: '13px' }}>{c.timing}</span>
-                  <span style={{ padding: '3px 8px', background: '#E8F5F0', color: '#0F4C3A', borderRadius: '6px', fontSize: '11px', fontWeight: 700 }}>{c.cleaner}</span>
-                </div>
-              ))}
-              {autoScheduled.map(s => (
-                <div key={s.id} style={{ display: 'grid', gridTemplateColumns: '24px 1fr auto auto auto', gap: '12px', padding: '10px 14px', background: 'white', borderRadius: '8px', border: '1px solid #BBF7D0', alignItems: 'center' }}>
-                  <div style={{ color: '#16A34A', fontWeight: 800 }}>✓</div>
-                  <div>
-                    <strong style={{ fontSize: '14px' }}>{s.clientName}</strong>
-                    <div style={{ fontSize: '11px', color: '#888' }}>{s.location} {s.reminderSent && '· reminded ✓'}</div>
-                  </div>
-                  <span style={{ fontSize: '10px', padding: '2px 7px', borderRadius: '10px', fontWeight: 800, background: '#7C3AED', color: 'white', textTransform: 'uppercase' }}>Pre-scheduled</span>
-                  <span className="mono" style={{ fontWeight: 700, fontSize: '13px' }}>{s.timing}</span>
-                  <span style={{ padding: '3px 8px', background: '#E8F5F0', color: '#0F4C3A', borderRadius: '6px', fontSize: '11px', fontWeight: 700 }}>{s.cleaner}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* ========== DARK GREEN: SMART SUGGESTIONS ========== */}
-      {rows.length > 0 && (
-        <div style={{ background: 'white', borderRadius: '14px', border: `2px solid ${colors.accent}`, overflow: 'hidden', boxShadow: '0 4px 20px rgba(15,76,58,0.08)' }}>
-          <div style={{ background: `linear-gradient(135deg, ${colors.accent}, #1a6b55)`, color: 'white', padding: '18px 22px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '12px' }}>
-            <div>
-              <div style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', background: '#F4D35E', color: colors.accent, padding: '3px 10px', borderRadius: '20px', fontSize: '11px', fontWeight: 800, letterSpacing: '0.05em', textTransform: 'uppercase', marginBottom: '6px' }}>💡 Smart Suggestions</div>
-              <div className="display-font" style={{ fontSize: '20px', fontWeight: 800, marginBottom: '2px' }}>{rows.length} flexible pattern clients likely due today</div>
-              <div style={{ fontSize: '12px', opacity: 0.9, maxWidth: '500px' }}>These have no fixed schedule — I guessed time &amp; cleaner from past bookings. Review each before adding.</div>
-            </div>
-            <div style={{ background: 'rgba(255,255,255,0.15)', padding: '10px 16px', borderRadius: '10px', textAlign: 'center', minWidth: '110px' }}>
-              <div className="display-font" style={{ fontSize: '26px', fontWeight: 800, lineHeight: 1 }}>{selectedCount}</div>
-              <div style={{ fontSize: '10px', opacity: 0.85, textTransform: 'uppercase', letterSpacing: '0.08em', marginTop: '2px' }}>selected</div>
-            </div>
-          </div>
-
-          <div style={{ padding: '14px 22px 6px' }}>
-            {rows.map(r => {
-              const cadenceBadge = {
-                'DAILY': { bg: '#DC2626', label: 'Daily' },
-                'SEMI-WEEKLY': { bg: '#EA580C', label: 'Semi-weekly' },
-                'WEEKLY': { bg: colors.accent, label: 'Weekly' },
-                'BI-WEEKLY': { bg: '#7C3AED', label: 'Bi-weekly' },
-                'MONTHLY': { bg: '#0369A1', label: 'Monthly' },
-              }[r.cadence] || { bg: '#888', label: r.cadence };
-              return (
-                <div key={r.clientId} style={{ display: 'grid', gridTemplateColumns: '32px 1fr', gap: '12px', padding: '14px', alignItems: 'start', borderRadius: '10px', marginBottom: '10px', border: `1.5px solid ${r.checked ? colors.accent : colors.border}`, background: r.checked ? '#E8F5F0' : 'white', opacity: r.checked ? 1 : 0.55 }}>
-                  <div style={{ cursor: 'pointer', paddingTop: '2px' }} onClick={() => toggleRow(r.clientId)}>
-                    <div style={{ width: '22px', height: '22px', border: `2px solid ${r.checked ? colors.accent : '#999'}`, borderRadius: '6px', display: 'flex', alignItems: 'center', justifyContent: 'center', background: r.checked ? colors.accent : 'white', fontWeight: 800, color: 'white' }}>
-                      {r.checked ? '✓' : ''}
-                    </div>
-                  </div>
-                  <div>
-                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', marginBottom: '6px' }}>
-                      <div style={{ fontWeight: 700, fontSize: '15px' }}>{r.clientName}</div>
-                      <span style={{ padding: '3px 8px', borderRadius: '20px', fontSize: '10px', fontWeight: 800, letterSpacing: '0.03em', textTransform: 'uppercase', background: cadenceBadge.bg, color: 'white' }}>{cadenceBadge.label}</span>
-                    </div>
-                    <div style={{ fontSize: '12px', color: '#666', marginBottom: '10px' }}>{r.reason}</div>
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr auto', gap: '8px', alignItems: 'end' }}>
-                      <div style={{ display: 'flex', flexDirection: 'column' }}>
-                        <label style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#888', fontWeight: 700, marginBottom: '4px' }}>Time</label>
-                        <input type="text" value={r.timeEdit} onChange={e => updateRowField(r.clientId, 'timeEdit', e.target.value)} style={{ padding: '7px 10px', border: `1.5px solid ${colors.border}`, borderRadius: '7px', fontSize: '13px', fontWeight: 600, background: 'white', fontFamily: 'inherit' }} disabled={!r.checked} />
-                      </div>
-                      <div style={{ display: 'flex', flexDirection: 'column' }}>
-                        <label style={{ fontSize: '10px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#888', fontWeight: 700, marginBottom: '4px' }}>Cleaner</label>
-                        <select value={r.cleanerEdit} onChange={e => updateRowField(r.clientId, 'cleanerEdit', e.target.value)} style={{ padding: '7px 10px', border: `1.5px solid ${colors.border}`, borderRadius: '7px', fontSize: '13px', fontWeight: 600, background: 'white', fontFamily: 'inherit' }} disabled={!r.checked}>
-                          {allCleaners.map(c => <option key={c}>{c}</option>)}
-                          {r.cleanerEdit && !allCleaners.includes(r.cleanerEdit) && <option key={r.cleanerEdit}>{r.cleanerEdit}</option>}
-                        </select>
-                      </div>
-                      <button onClick={() => skipRow(r.clientId)} style={{ padding: '6px 10px', border: '1.5px solid #FEE2E2', background: '#FEF2F2', color: '#DC2626', borderRadius: '7px', fontWeight: 700, fontSize: '11px', cursor: 'pointer', fontFamily: 'inherit', alignSelf: 'end' }}>Skip</button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <div style={{ background: '#FAF7F0', padding: '16px 22px', display: 'flex', gap: '12px', alignItems: 'center', justifyContent: 'flex-end', borderTop: `1px solid ${colors.border}` }}>
-            <button className="btn" onClick={onDismiss}>Dismiss</button>
-            <button className="btn btn-primary" onClick={addSelectedSuggestions} disabled={selectedCount === 0}>
-              <Check size={14} /> {selectedCount === 0 ? 'Nothing selected' : `Add ${selectedCount} to Bookings`}
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* ========== GOLD: TOMORROW'S REMINDERS ========== */}
-      {tomorrowReminders.length > 0 && (
-        <div style={{ background: 'linear-gradient(135deg, #FEF9E7 0%, white 100%)', border: '2px solid #F4D35E', borderRadius: '14px', padding: '20px 22px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '14px', flexWrap: 'wrap', gap: '10px' }}>
-            <div>
-              <div className="display-font" style={{ fontSize: '18px', fontWeight: 800, color: '#78350F', display: 'flex', alignItems: 'center', gap: '10px' }}>
-                📱 Send WhatsApp reminders for tomorrow
-              </div>
-              <div style={{ fontSize: '12px', color: '#92400E', marginTop: '2px' }}>
-                {tomorrowReminders.length} pre-scheduled booking{tomorrowReminders.length > 1 ? 's' : ''} on {new Date(tomorrowStr + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })} — remind each client tonight
-              </div>
-            </div>
-            {tomorrowReminders.filter(r => !r.reminderSent).length > 0 && (
-              <button className="btn" style={{ background: '#25D366', color: 'white', borderColor: '#25D366' }} onClick={sendAllReminders}>
-                <MessageCircle size={14} /> Send all {tomorrowReminders.filter(r => !r.reminderSent).length}
-              </button>
-            )}
-          </div>
-          {tomorrowReminders.map(r => (
-            <div key={r.id} style={{ display: 'grid', gridTemplateColumns: '1fr auto', gap: '12px', padding: '12px 14px', background: r.reminderSent ? '#F0FDF4' : 'white', borderRadius: '10px', marginBottom: '8px', border: `1px solid ${r.reminderSent ? '#86EFAC' : '#FDE68A'}`, alignItems: 'center', opacity: r.reminderSent ? 0.65 : 1 }}>
-              <div>
-                <div style={{ fontWeight: 700, fontSize: '14px', marginBottom: '2px' }}>{r.clientName}</div>
-                <div style={{ fontSize: '11px', color: '#666' }}>
-                  tomorrow {r.timing} · {r.location || '(no address)'} · <span className="mono">{r.phone || '(no phone)'}</span>
-                </div>
-              </div>
-              {r.reminderSent ? (
-                <span style={{ background: '#16A34A', color: 'white', fontSize: '10px', padding: '4px 10px', borderRadius: '4px', fontWeight: 800 }}>✓ SENT</span>
-              ) : (
-                <button className="btn btn-sm" style={{ background: '#25D366', color: 'white', borderColor: '#25D366' }} onClick={() => sendReminder(r)}>
-                  <MessageCircle size={12} /> Send
-                </button>
-              )}
-            </div>
-          ))}
-        </div>
-      )}
-
-    </div>
-  );
-}
-
-// ============================================================================
-// ========== BOOK LATER LAUNCHER (purple button + modal) =====================
-// ============================================================================
-function BookLaterLauncher({ clients, allCleaners, colors, scheduledBookings, saveScheduledBookings }) {
-  const [open, setOpen] = React.useState(false);
-  const tomorrow = (() => {
-    const d = new Date(); d.setDate(d.getDate() + 1); return d.toISOString().slice(0, 10);
-  })();
-  return (
-    <>
-      <div style={{ display: 'flex', gap: '10px', margin: '0 0 16px', alignItems: 'center', flexWrap: 'wrap' }}>
-        <button className="btn" onClick={() => setOpen(true)} style={{ background: '#7C3AED', color: 'white', borderColor: '#7C3AED', fontWeight: 700 }}>
-          📅 Book Later (future appointment)
-        </button>
-        <div style={{ fontSize: '12px', color: colors.ink + '77' }}>
-          {scheduledBookings.filter(s => s.status === 'pending' && new Date(s.date) >= new Date(new Date().toISOString().slice(0,10))).length} upcoming scheduled bookings
-        </div>
-      </div>
-      {open && (
-        <BookLaterModal
-          clients={clients}
-          allCleaners={allCleaners}
-          colors={colors}
-          scheduledBookings={scheduledBookings}
-          saveScheduledBookings={saveScheduledBookings}
-          defaultDate={tomorrow}
-          onClose={() => setOpen(false)}
-        />
-      )}
-    </>
-  );
-}
-
-function BookLaterModal({ clients, allCleaners, colors, scheduledBookings, saveScheduledBookings, defaultDate, onClose }) {
-  const [search, setSearch] = React.useState('');
-  const [picked, setPicked] = React.useState(null); // existing client or null
-  const [form, setForm] = React.useState({
-    clientName: '', phone: '', location: '', lat: null, lng: null,
-    date: defaultDate, timing: '', cleaner: allCleaners[0] || '',
-    pricePerHour: 25, pickupType: 'OFFICE', withMaterials: false,
-    paymentType: 'ONLINE', notes: '', reminderPref: true,
-  });
-
-  // Match clients by name or phone
-  const searchDigits = search.replace(/[^\d]/g, '');
-  const matches = search.trim().length === 0 ? [] : clients.filter(c => {
-    const n = c.name && c.name.toLowerCase().includes(search.toLowerCase());
-    const p = searchDigits.length >= 3 && c.phone && c.phone.replace(/[^\d]/g, '').includes(searchDigits);
-    return n || p;
-  }).slice(0, 6);
-
-  const pickClient = (c) => {
-    setPicked(c);
-    setForm(f => ({ ...f, clientName: c.name, phone: c.phone || '', location: c.address || '', lat: c.lat, lng: c.lng, pricePerHour: c.defaultRate || 25, withMaterials: c.defaultMaterials || false }));
-  };
-
-  const save = () => {
-    if (!form.clientName.trim()) return alert('Client name is required');
-    if (!form.date) return alert('Date is required');
-    if (new Date(form.date) < new Date(new Date().toISOString().slice(0, 10))) return alert('Date must be today or future');
-    if (!form.timing.trim()) return alert('Time is required (e.g. 10-12)');
-    if (!form.cleaner) return alert('Pick a cleaner');
-    const newSched = {
-      id: 'sb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 7),
-      clientId: picked?.id || null,
-      clientName: form.clientName.trim(),
-      phone: form.phone.trim(), location: form.location.trim(),
-      lat: form.lat, lng: form.lng,
-      date: form.date, timing: form.timing.trim(), cleaner: form.cleaner,
-      pricePerHour: Number(form.pricePerHour) || 25,
-      pickupType: form.pickupType, withMaterials: !!form.withMaterials,
-      paymentType: form.paymentType, notes: form.notes.trim(),
-      reminderPref: form.reminderPref, reminderSent: false,
-      autoAdded: false, status: 'pending',
-    };
-    saveScheduledBookings([...scheduledBookings, newSched]);
-    alert(`✓ Scheduled for ${new Date(form.date + 'T12:00:00').toLocaleDateString('en-GB', { weekday: 'short', day: 'numeric', month: 'short' })}. ${form.reminderPref ? 'WhatsApp reminder will show the evening before.' : ''}`);
-    onClose();
-  };
-
-  return (
-    <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: '20px' }}>
-      <div onClick={e => e.stopPropagation()} style={{ background: 'white', borderRadius: '14px', padding: '24px', maxWidth: '540px', width: '100%', maxHeight: '90vh', overflowY: 'auto' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '18px' }}>
-          <h3 className="display-font" style={{ margin: 0, fontSize: '22px', fontWeight: 800, color: colors.accent }}>📅 Book Later</h3>
-          <button onClick={onClose} style={{ background: 'transparent', border: 'none', cursor: 'pointer', color: '#999', fontSize: '18px' }}>✕</button>
-        </div>
-
-        {!picked && (
-          <div style={{ marginBottom: '14px' }}>
-            <label style={{ display: 'block', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Search existing client (or type new below)</label>
-            <input className="input" placeholder="Name or phone..." value={search} onChange={e => setSearch(e.target.value)} />
-            {matches.length > 0 && (
-              <div style={{ marginTop: '8px', display: 'flex', flexDirection: 'column', gap: '6px', maxHeight: '200px', overflowY: 'auto' }}>
-                {matches.map(c => (
-                  <button key={c.id} onClick={() => pickClient(c)} style={{ padding: '10px 12px', background: colors.soft, border: `1px solid ${colors.border}`, borderRadius: '8px', textAlign: 'left', cursor: 'pointer', fontSize: '13px', fontFamily: 'inherit' }}>
-                    <div style={{ fontWeight: 700 }}>{c.name}</div>
-                    <div style={{ fontSize: '11px', color: '#777' }}>{c.phone} · {c.address}</div>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
-
-        {picked && (
-          <div style={{ background: colors.accentLight || '#F0F8F4', border: `1px solid ${colors.accent}`, borderRadius: '8px', padding: '10px 12px', marginBottom: '14px', fontSize: '13px' }}>
-            <strong>{picked.name}</strong>
-            <button style={{ background: 'none', border: 'none', color: colors.accent, fontSize: '11px', cursor: 'pointer', marginLeft: '10px', fontWeight: 700 }} onClick={() => { setPicked(null); setForm(f => ({ ...f, clientName: '', phone: '', location: '', lat: null, lng: null })); }}>Change</button>
-          </div>
-        )}
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
-          <label>
-            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Client name *</div>
-            <input className="input" value={form.clientName} onChange={e => setForm({ ...form, clientName: e.target.value })} placeholder="Full name" />
-          </label>
-          <label>
-            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Phone (for reminder)</div>
-            <input className="input" value={form.phone} onChange={e => setForm({ ...form, phone: e.target.value })} placeholder="+971 50 ..." />
-          </label>
-        </div>
-
-        <label style={{ display: 'block', marginBottom: '12px' }}>
-          <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Address</div>
-          <input className="input" value={form.location} onChange={e => setForm({ ...form, location: e.target.value })} placeholder="Apt, building, area" />
-        </label>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
-          <label>
-            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Date *</div>
-            <input className="input" type="date" value={form.date} onChange={e => setForm({ ...form, date: e.target.value })} min={new Date().toISOString().slice(0, 10)} />
-          </label>
-          <label>
-            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Time *</div>
-            <input className="input" value={form.timing} onChange={e => setForm({ ...form, timing: e.target.value })} placeholder="10-12 or 14:30-16:30" />
-          </label>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
-          <label>
-            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Cleaner *</div>
-            <select className="select" value={form.cleaner} onChange={e => setForm({ ...form, cleaner: e.target.value })}>
-              {allCleaners.map(c => <option key={c}>{c}</option>)}
-            </select>
-          </label>
-          <label>
-            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Price per hour</div>
-            <input className="input" type="number" value={form.pricePerHour} onChange={e => setForm({ ...form, pricePerHour: e.target.value })} />
-          </label>
-        </div>
-
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px', marginBottom: '12px' }}>
-          <label>
-            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Pickup</div>
-            <select className="select" value={form.pickupType} onChange={e => setForm({ ...form, pickupType: e.target.value })}>
-              <option>OFFICE</option><option>HOME</option>
-            </select>
-          </label>
-          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', paddingTop: '18px' }}>
-            <input type="checkbox" checked={form.withMaterials} onChange={e => setForm({ ...form, withMaterials: e.target.checked })} style={{ transform: 'scale(1.2)' }} />
-            <span style={{ fontSize: '13px' }}>With materials</span>
-          </label>
-        </div>
-
-        <label style={{ display: 'block', marginBottom: '12px' }}>
-          <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: '#666', fontWeight: 700, marginBottom: '6px' }}>Notes</div>
-          <textarea className="input" rows="2" value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Any special instructions..." style={{ resize: 'vertical' }} />
-        </label>
-
-        <label style={{ display: 'flex', alignItems: 'center', gap: '10px', padding: '10px 12px', background: colors.accentLight || '#F0F8F4', borderRadius: '8px', marginBottom: '16px', cursor: 'pointer' }}>
-          <input type="checkbox" checked={form.reminderPref} onChange={e => setForm({ ...form, reminderPref: e.target.checked })} style={{ transform: 'scale(1.2)' }} />
-          <div>
-            <div style={{ fontWeight: 700, fontSize: '13px' }}>Send WhatsApp reminder evening before</div>
-            <div style={{ fontSize: '11px', color: '#666' }}>Shows up in the Reminders panel the day before</div>
-          </div>
-        </label>
-
-        <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', paddingTop: '14px', borderTop: `1px solid ${colors.border}` }}>
-          <button className="btn" onClick={onClose}>Cancel</button>
-          <button className="btn btn-primary" onClick={save}><Save size={14} /> Save &amp; Schedule</button>
-        </div>
-      </div>
-    </div>
-  );
-}
