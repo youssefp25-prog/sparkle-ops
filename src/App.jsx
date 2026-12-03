@@ -1594,7 +1594,7 @@ export default function CleaningApp() {
           </div>
         )}
         {view === 'input' && <InputView bookings={bookings} bookingsWithCalc={bookingsWithCalc} updateBooking={updateBooking} addBooking={addBooking} removeBooking={removeBooking} clearDay={clearDay} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} activeCleaners={activeCleaners} allCleaners={allCleaners} clients={clients} saveClients={saveClients} setClientPickerFor={setClientPickerFor} setBookingPinFor={setBookingPinFor} contracts={contracts} generateFromContracts={generateFromContracts} exportEverythingExcel={exportEverythingExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
-        {view === 'deployment' && <DeploymentView byCleaner={byCleaner} CLEANERS={allCleaners} date={date} formatDate={formatDate} colors={colors} printPage={printPage} isAdminMode={isAdminMode} />}
+        {view === 'deployment' && <DeploymentView byCleaner={byCleaner} CLEANERS={allCleaners} date={date} formatDate={formatDate} colors={colors} printPage={printPage} isAdminMode={isAdminMode} loadDate={loadDate} />}
         {view === 'report' && <ReportView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} printPage={printPage} exportCSV={exportCSV} exportDailyReportExcel={exportDailyReportExcel} isAdminMode={isAdminMode} />}
         {view === 'clients' && <ClientsView clients={clients} saveClients={saveClients} colors={colors} allBookings={allBookingsWithDate} exportClientsExcel={exportClientsExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
         {view === 'cleaners' && <CleanersView cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} CLEANERS={CLEANERS} PAYROLL_ROSTER={PAYROLL_ROSTER} colors={colors} isAdminMode={isAdminMode} />}
@@ -3208,7 +3208,7 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
   );
 }
 
-function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPage }) {
+function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPage, loadDate }) {
   // Build the list of cleaners to render as columns:
   //   1) First, cleaners from the known roster who have bookings today (keeps familiar order)
   //   2) Then, ANY extra cleaners found on bookings that aren't in the roster — this is the
@@ -3226,14 +3226,62 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
   const displayCleaners = hasAnyBookings ? activeCleaners : CLEANERS;
   const maxJobs = Math.max(1, ...displayCleaners.map(c => (byCleaner[c] || []).length));
 
+  // ============ DAY NAVIGATION (swipe + buttons) ============
+  // Shift the current date by N days and call loadDate with the ISO string.
+  const shiftDate = (days) => {
+    if (!loadDate) return;
+    const d = new Date(date);
+    d.setDate(d.getDate() + days);
+    loadDate(d.toISOString().slice(0, 10));
+  };
+  const goPrev = () => shiftDate(-1);
+  const goNext = () => shiftDate(1);
+
+  // Touch handlers for swipe-to-change-day on mobile.
+  // Swipe LEFT (finger drags right→left) → next day; swipe RIGHT → previous day.
+  // Threshold: 50px horizontal, vertical movement must stay under 40px to avoid
+  // misfiring when the user is scrolling the table.
+  const touchStart = React.useRef(null);
+  const onTouchStart = (e) => {
+    const t = e.touches[0];
+    touchStart.current = { x: t.clientX, y: t.clientY };
+  };
+  const onTouchEnd = (e) => {
+    if (!touchStart.current) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - touchStart.current.x;
+    const dy = t.clientY - touchStart.current.y;
+    touchStart.current = null;
+    if (Math.abs(dy) > 40) return;        // mostly vertical → let scroll happen
+    if (Math.abs(dx) < 50) return;        // too small → ignore
+    if (dx < 0) goNext(); else goPrev();
+  };
+
   return (
-    <div>
-      <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+    <div onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
+      <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
         <div>
           <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Deployment Schedule</h2>
-          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>Print-ready grid by cleaner</p>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>👆 Swipe left/right on mobile · or use the arrows to change day</p>
         </div>
-        <button className="btn btn-primary" onClick={printPage}><Printer size={14} /> Print</button>
+        <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+          <button className="btn" onClick={goPrev} title="Previous day" style={{ padding: '8px 12px', fontWeight: 700 }}>◀ Prev</button>
+          <div style={{
+            padding: '8px 14px',
+            background: colors.soft,
+            border: `1px solid ${colors.border}`,
+            borderRadius: '8px',
+            fontSize: '13px',
+            fontWeight: 700,
+            minWidth: '180px',
+            textAlign: 'center',
+            fontFamily: 'JetBrains Mono, monospace'
+          }}>
+            {formatDate(date)}
+          </div>
+          <button className="btn" onClick={goNext} title="Next day" style={{ padding: '8px 12px', fontWeight: 700 }}>Next ▶</button>
+          <button className="btn btn-primary" onClick={printPage} style={{ marginLeft: '6px' }}><Printer size={14} /> Print</button>
+        </div>
       </div>
       <div style={{ background: 'white', padding: '24px', borderRadius: '8px', border: `1px solid ${colors.border}` }}>
         <div style={{ background: colors.headerGreen, color: 'white', textAlign: 'center', padding: '14px', fontSize: '20px', fontWeight: 700, fontFamily: 'Fraunces, serif', border: `2px solid ${colors.ink}`, borderBottom: 'none' }}>Deployment — {formatDate(date)}</div>
