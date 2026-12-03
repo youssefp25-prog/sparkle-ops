@@ -1568,7 +1568,6 @@ export default function CleaningApp() {
           <button className={`tab ${view === 'driver' ? 'active' : ''}`} onClick={() => setView('driver')}><Truck size={15} /> Driver</button>
           <button className={`tab ${view === 'invoices' ? 'active' : ''}`} onClick={() => setView('invoices')}><Receipt size={15} /> Invoices</button>
           <button className={`tab ${view === 'expenses' ? 'active' : ''}`} onClick={() => setView('expenses')}><Wallet size={15} /> Expenses</button>
-          {!isAdminMode && <button className={`tab ${view === 'payroll' ? 'active' : ''}`} onClick={() => setView('payroll')}><Users size={15} /> Payroll</button>}
           {!isAdminMode && <button className={`tab ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings size={15} /> Settings</button>}
         </div>
       </div>
@@ -1607,7 +1606,6 @@ export default function CleaningApp() {
         {view === 'driver' && <DriverView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} cleanerHomes={cleanerHomes} saveCleanerHomes={saveCleanerHomes} officeAddress={officeAddress} saveOfficeAddress={saveOfficeAddress} CLEANER_COLORS={CLEANER_COLORS} CLEANERS={allCleaners} updateBooking={updateBooking} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} isAdminMode={isAdminMode} />}
         {view === 'invoices' && <InvoicesView allBookings={allBookingsWithDate} clients={clients} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} currentDate={date} currentBookings={bookings} savedDays={savedDays} isAdminMode={isAdminMode} />}
         {view === 'expenses' && <ExpensesView expenses={expenses} saveExpenses={saveExpenses} colors={colors} totalRevenue={totalRevenue} bookingsWithCalc={bookingsWithCalc} allBookings={allBookingsWithDate} payroll={payroll} savePayroll={savePayroll} PAYROLL_ROSTER={PAYROLL_ROSTER} cleanerProfiles={cleanerProfiles} isAdminMode={isAdminMode} />}
-        {view === 'payroll' && !isAdminMode && <PayrollView payroll={payroll} savePayroll={savePayroll} CLEANERS={CLEANERS} PAYROLL_ROSTER={PAYROLL_ROSTER} colors={colors} allBookings={allBookingsWithDate} cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} isAdminMode={isAdminMode} />}
         {view === 'settings' && !isAdminMode && <SettingsView companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} cloudStatus={cloudStatus} lastSync={lastSync} bookings={bookings} savedDays={savedDays} clients={clients} contracts={contracts} cleanerHomes={cleanerHomes} officeAddress={officeAddress} expenses={expenses} setCloudStatus={setCloudStatus} setLastSync={setLastSync} isAdminMode={isAdminMode} />}
       </div>
 
@@ -5363,56 +5361,8 @@ function ExpensesView({ expenses, saveExpenses, colors, totalRevenue, bookingsWi
 
   const monthTotal = filtered.reduce((s, e) => s + parseFloat(e.amount || 0), 0);
 
-  // ============ PAYROLL SUMMARY (pulls from Payroll tab data) ============
-  // For the selected month, build one row per employee with:
-  //   Base Salary | Bonuses (Incentive) | Deductions | Net Total
-  // Grand total then adds "Other Expenses" (the regular expenses table) at the bottom.
-  const payrollForMonth = (payroll && payroll[monthKeyFilter]) || {};
-  // Merge PAYROLL_ROSTER with any custom cleaners added via the Cleaners tab.
-  // Each custom cleaner gets its default salary from their profile (falls back to 1800).
-  const baseRosterList = PAYROLL_ROSTER || [];
-  const baseNames = new Set(baseRosterList.map(p => p.name));
-  const customEntries = Object.entries(cleanerProfiles || {})
-    .filter(([name]) => !baseNames.has(name))
-    .map(([name, profile]) => ({
-      name,
-      defaultSalary: Number(profile.salaryPerMonth) > 0 ? Number(profile.salaryPerMonth) : 1800,
-      role: profile.role || 'Cleaner',
-    }));
-  const rosterList = [...baseRosterList, ...customEntries];
-  const payrollRows = rosterList.map(person => {
-    const rec = payrollForMonth[person.name] || { salary: 0, bonuses: [], deductions: [] };
-    const salary = Number(rec.salary || 0);
-    const bonuses = (rec.bonuses || []).reduce((s, b) => s + Number(b.amount || 0), 0);
-    const deductions = (rec.deductions || []).reduce((s, d) => s + Number(d.amount || 0), 0);
-    const net = salary + bonuses - deductions;
-    return { name: person.name, role: person.role, defaultSalary: person.defaultSalary, salary, bonuses, deductions, net };
-  });
-  const payrollTotalSalary = payrollRows.reduce((s, r) => s + r.salary, 0);
-  const payrollTotalBonuses = payrollRows.reduce((s, r) => s + r.bonuses, 0);
-  const payrollTotalDeductions = payrollRows.reduce((s, r) => s + r.deductions, 0);
-  const payrollTotalNet = payrollRows.reduce((s, r) => s + r.net, 0);
-  const grandTotal = payrollTotalNet + monthTotal;
-
-  // Count how many people have a salary already set for this month
-  const filledSalaries = payrollRows.filter(r => r.salary > 0).length;
-  const allSalariesFilled = filledSalaries === rosterList.length && rosterList.length > 0;
-
-  // ONE-CLICK: fill in every employee's default salary for the selected month.
-  // Preserves any existing bonuses/deductions; only overwrites the base salary.
-  const generateAllSalaries = () => {
-    if (rosterList.length === 0) return;
-    const msg = filledSalaries > 0
-      ? `This will set default salaries for ${rosterList.length} employees for ${months[filterMonth]} ${filterYear}, overwriting any existing base salary values (bonuses & deductions will be preserved). Continue?`
-      : `Set default salaries for ${rosterList.length} employees for ${months[filterMonth]} ${filterYear}?`;
-    if (!confirm(msg)) return;
-    const monthData = { ...(payroll[monthKeyFilter] || {}) };
-    rosterList.forEach(person => {
-      const existing = monthData[person.name] || { salary: 0, bonuses: [], deductions: [], attendance: {}, workingHours: 0, notes: '' };
-      monthData[person.name] = { ...existing, salary: person.defaultSalary };
-    });
-    savePayroll({ ...payroll, [monthKeyFilter]: monthData });
-  };
+  // Payroll / salaries feature removed — Expenses now only tracks the Other Expenses
+  // table; salary data is no longer calculated or shown here.
 
 
 
@@ -5518,118 +5468,34 @@ function ExpensesView({ expenses, saveExpenses, colors, totalRevenue, bookingsWi
         </div>
       </div>
 
-      {/* ============ MONTHLY PAYROLL SUMMARY TABLE ============ */}
-      {/* Rolls up salary + bonuses (incentives) − deductions per employee for the selected month.
-          Data comes from the Payroll tab. If an employee has no record for the month, they show 0s.
-          The GRAND TOTAL at the bottom includes both payroll AND "Other Expenses" for the same month. */}
+      {/* ============ MONTHLY EXPENSES TOTAL ============ */}
+      {/* Payroll / salaries feature was removed — this just shows the Other Expenses
+          total for the selected month. */}
       <div style={{ background: 'white', borderRadius: '12px', border: `1px solid ${colors.border}`, padding: '20px', marginBottom: '20px', overflow: 'hidden' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '12px', flexWrap: 'wrap', gap: '8px' }}>
+        <div style={{ marginBottom: '12px' }}>
+          <h3 className="display-font" style={{ margin: 0, fontSize: '17px', fontWeight: 700 }}>Monthly Expenses · {months[filterMonth]} {filterYear}</h3>
+          <p style={{ margin: '4px 0 0', fontSize: '12px', color: colors.ink + '99' }}>
+            {filtered.length} {filtered.length === 1 ? 'expense' : 'expenses'} recorded this month.
+          </p>
+        </div>
+
+        {/* Monthly total card */}
+        <div style={{ padding: '16px 20px', background: colors.headerGreen, color: 'white', borderRadius: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
           <div>
-            <h3 className="display-font" style={{ margin: 0, fontSize: '17px', fontWeight: 700 }}>Monthly Payroll Summary · {months[filterMonth]} {filterYear}</h3>
-            <p style={{ margin: '4px 0 0', fontSize: '12px', color: colors.ink + '99' }}>
-              Salary + Incentives − Deductions per employee. {filledSalaries === 0 ? 'Click Generate to fill default salaries.' : `${filledSalaries} of ${rosterList.length} salaries set.`}
-            </p>
+            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.1em', color: colors.gold, fontWeight: 700 }}>MONTHLY TOTAL</div>
+            <div style={{ fontSize: '11px', color: 'white', opacity: 0.8, marginTop: '2px' }}>Sum of every expense in {months[filterMonth]} {filterYear}</div>
           </div>
-          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-            {rosterList.length > 0 && (
-              <button
-                onClick={generateAllSalaries}
-                className="btn btn-primary"
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '8px 14px', fontSize: '13px' }}
-                title="One click fills every employee's default salary for this month"
-              >
-                <RefreshCw size={13} /> {allSalariesFilled ? 'Regenerate' : 'Generate'} All Salaries
-              </button>
-            )}
-            <div style={{ padding: '6px 12px', background: colors.accentLight, border: `1px solid ${colors.accent}`, borderRadius: '8px', fontSize: '11px', color: colors.accent, fontWeight: 700, display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-              <Users size={12} /> {rosterList.length} employees
-            </div>
-          </div>
+          <div className="display-font mono" style={{ fontSize: '28px', fontWeight: 800, color: 'white' }}>{monthTotal.toFixed(0)} <span style={{ fontSize: '15px' }}>AED</span></div>
         </div>
 
-        <div style={{ overflowX: 'auto' }}>
-          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
-            <thead>
-              <tr style={{ background: colors.headerGreen, color: 'white' }}>
-                <th style={{ padding: '10px 12px', textAlign: 'left', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', width: '40px' }}>#</th>
-                <th style={{ padding: '10px 12px', textAlign: 'left', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Employee Name</th>
-                <th style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Base Salary</th>
-                <th style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Incentive</th>
-                <th style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Deduction</th>
-                <th style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 700, fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>Net Total</th>
-              </tr>
-            </thead>
-            <tbody>
-              {payrollRows.length === 0 ? (
-                <tr>
-                  <td colSpan="6" style={{ padding: '30px 20px', textAlign: 'center', color: colors.ink + '66', fontSize: '13px', background: colors.soft }}>
-                    No employees in the payroll roster yet.
-                  </td>
-                </tr>
-              ) : payrollRows.map((r, idx) => (
-                <tr key={r.name} style={{ background: idx % 2 === 0 ? colors.soft + '55' : 'white', borderBottom: `1px solid ${colors.border}` }}>
-                  <td style={{ padding: '10px 12px', color: colors.ink + '99', fontWeight: 600 }}>{idx + 1}</td>
-                  <td style={{ padding: '10px 12px' }}>
-                    <div style={{ fontWeight: 700, fontFamily: 'Arial, sans-serif', textTransform: 'uppercase', letterSpacing: '0.03em' }}>{r.name}</div>
-                    {r.role && r.role !== 'Cleaner' && (
-                      <div style={{ fontSize: '10px', color: colors.ink + '77', marginTop: '2px', textTransform: 'uppercase', letterSpacing: '0.05em' }}>{r.role}</div>
-                    )}
-                  </td>
-                  <td className="mono" style={{ padding: '10px 12px', textAlign: 'right', color: r.salary === 0 ? colors.ink + '55' : colors.ink }}>
-                    {r.salary.toFixed(0)} AED
-                    {r.salary === 0 && r.defaultSalary && (
-                      <div style={{ fontSize: '9px', color: colors.ink + '55', marginTop: '2px' }}>default: {r.defaultSalary}</div>
-                    )}
-                  </td>
-                  <td className="mono" style={{ padding: '10px 12px', textAlign: 'right', color: r.bonuses > 0 ? '#166534' : colors.ink + '77' }}>{r.bonuses.toFixed(0)} AED</td>
-                  <td className="mono" style={{ padding: '10px 12px', textAlign: 'right', color: r.deductions > 0 ? '#991B1B' : colors.ink + '77' }}>{r.deductions.toFixed(0)} AED</td>
-                  <td className="mono" style={{ padding: '10px 12px', textAlign: 'right', fontWeight: 700, color: colors.accent, fontSize: '14px' }}>{r.net.toFixed(0)} AED</td>
-                </tr>
-              ))}
-              {payrollRows.length > 0 && (
-                <tr style={{ background: colors.headerGreen + '15', borderTop: `2px solid ${colors.accent}` }}>
-                  <td colSpan="2" style={{ padding: '12px', fontWeight: 700, fontSize: '13px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink }}>TOTAL</td>
-                  <td className="mono" style={{ padding: '12px', textAlign: 'right', fontWeight: 700 }}>{payrollTotalSalary.toFixed(0)} AED</td>
-                  <td className="mono" style={{ padding: '12px', textAlign: 'right', fontWeight: 700, color: '#166534' }}>{payrollTotalBonuses.toFixed(0)} AED</td>
-                  <td className="mono" style={{ padding: '12px', textAlign: 'right', fontWeight: 700, color: '#991B1B' }}>{payrollTotalDeductions.toFixed(0)} AED</td>
-                  <td className="mono" style={{ padding: '12px', textAlign: 'right', fontWeight: 800, color: colors.accent, fontSize: '15px' }}>{payrollTotalNet.toFixed(0)} AED</td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-
-        {/* Helper note for how to add incentives/deductions */}
-        <div style={{ marginTop: '10px', padding: '10px 14px', background: colors.accentLight, borderRadius: '8px', fontSize: '12px', color: colors.ink }}>
-          💡 <strong>Adding incentives or deductions?</strong> Go to the <strong>Payroll</strong> tab, pick the employee, then use the <strong>Bonuses</strong> or <strong>Deductions</strong> sub-tab. The totals here will update automatically.
-        </div>
-
-        {/* Other Expenses subtotal row */}
-        <div style={{ marginTop: '12px', padding: '14px 16px', background: colors.soft, borderRadius: '10px', display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-            <div style={{ fontSize: '13px', fontWeight: 700, textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink }}>
-              + Other Expenses <span style={{ fontSize: '11px', color: colors.ink + '77', fontWeight: 500, textTransform: 'none', letterSpacing: 0 }}>({filtered.length} {filtered.length === 1 ? 'entry' : 'entries'} in {months[filterMonth]})</span>
-            </div>
-            <div className="mono" style={{ fontWeight: 700, fontSize: '15px', color: colors.rust }}>{monthTotal.toFixed(0)} AED</div>
+        {filtered.length > 0 && (
+          <div style={{ marginTop: '10px', fontSize: '11px', color: colors.ink + '77', paddingLeft: '2px' }}>
+            Top categories: {filtered.slice(0, 5).map((e, i) => (
+              <span key={e.id}>{i > 0 && ' · '}<span style={{ fontWeight: 600 }}>{e.category}</span>: {parseFloat(e.amount).toFixed(0)}</span>
+            ))}
+            {filtered.length > 5 && <span> · +{filtered.length - 5} more</span>}
           </div>
-          {filtered.length > 0 && (
-            <div style={{ fontSize: '11px', color: colors.ink + '77', paddingLeft: '2px' }}>
-              {filtered.slice(0, 5).map((e, i) => (
-                <span key={e.id}>{i > 0 && ' · '}<span style={{ fontWeight: 600 }}>{e.category}</span>: {parseFloat(e.amount).toFixed(0)}</span>
-              ))}
-              {filtered.length > 5 && <span> · +{filtered.length - 5} more</span>}
-            </div>
-          )}
-        </div>
-
-        {/* GRAND TOTAL */}
-        <div style={{ marginTop: '12px', padding: '16px 20px', background: colors.headerGreen, color: 'white', borderRadius: '10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
-          <div>
-            <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.1em', color: colors.gold, fontWeight: 700 }}>GRAND TOTAL</div>
-            <div style={{ fontSize: '11px', color: 'white', opacity: 0.8, marginTop: '2px' }}>Salaries + Incentives − Deductions + Other Expenses</div>
-          </div>
-          <div className="display-font mono" style={{ fontSize: '28px', fontWeight: 800, color: 'white' }}>{grandTotal.toFixed(0)} <span style={{ fontSize: '15px' }}>AED</span></div>
-        </div>
+        )}
       </div>
 
       {/* Filters */}
