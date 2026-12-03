@@ -1610,7 +1610,12 @@ export default function CleaningApp() {
       </div>
 
       {clientPickerFor && <ClientPickerModal clients={clients} onPick={(c) => applyClientToBooking(clientPickerFor, c)} onClose={() => setClientPickerFor(null)} colors={colors} />}
-      {bookingPinFor && <LocationPickerModal title="Pin Booking Location" initialLat={bookings.find(b => b.id === bookingPinFor)?.lat} initialLng={bookings.find(b => b.id === bookingPinFor)?.lng} initialAddress={bookings.find(b => b.id === bookingPinFor)?.location || ''} onSave={(lat, lng, address) => { updateBooking(bookingPinFor, 'lat', lat); updateBooking(bookingPinFor, 'lng', lng); if (address) updateBooking(bookingPinFor, 'location', address); setBookingPinFor(null); }} onClose={() => setBookingPinFor(null)} colors={colors} />}
+      {bookingPinFor && <LocationPickerModal title="Pin Booking Location" initialLat={bookings.find(b => b.id === bookingPinFor)?.lat} initialLng={bookings.find(b => b.id === bookingPinFor)?.lng} initialAddress={bookings.find(b => b.id === bookingPinFor)?.location || ''} onSave={(lat, lng /*, address */) => {
+        // Only save coords — never overwrite the address the user typed.
+        updateBooking(bookingPinFor, 'lat', lat);
+        updateBooking(bookingPinFor, 'lng', lng);
+        setBookingPinFor(null);
+      }} onClose={() => setBookingPinFor(null)} colors={colors} />}
       {showExportRange && <ExportRangeModal onExport={performMegaExport} onClose={() => setShowExportRange(false)} colors={colors} allBookings={allBookingsWithDate} expenses={expenses} />}
     </div>
   );
@@ -1724,44 +1729,34 @@ Thank you for choosing us!
                       <div style={{ display: 'flex', gap: '3px', marginBottom: '3px' }}>
                         <input
                           className="input"
-                          placeholder="Apt 101 Bldg"
+                          placeholder="Apt 101 Bldg (your own text — pin won't overwrite)"
                           value={b.location}
                           onChange={e => updateBooking(b.id, 'location', e.target.value)}
-                          onPaste={e => {
-                            // Smart paste: if the user pastes a Google Maps link / coords, extract lat/lng too.
-                            // This runs AS WELL AS the normal onChange, so for plain text addresses nothing special happens.
-                            const pasted = e.clipboardData?.getData('text') || '';
-                            if (!pasted) return;
-                            const parsed = parseLocationInput(pasted);
-                            if (parsed.lat && parsed.lng) {
-                              e.preventDefault();
-                              updateBooking(b.id, 'location', parsed.address);
-                              updateBooking(b.id, 'lat', parsed.lat);
-                              updateBooking(b.id, 'lng', parsed.lng);
-                            }
-                          }}
                           style={{ minWidth: '160px' }}
                         />
                         <button
                           className="btn btn-sm"
-                          title="Paste location from WhatsApp (coords or Google Maps link)"
+                          title="Paste the GPS pin link the client shared on WhatsApp — only adds GPS coordinates, your typed address stays"
                           onClick={async () => {
                             try {
                               const text = await navigator.clipboard.readText();
                               if (!text) {
-                                alert('Clipboard is empty.\n\nFirst copy a location:\n1. Open the WhatsApp location message\n2. Tap "View in Google Maps"\n3. Long-press the pin\n4. Tap the coordinates to copy\n\nOR copy the Google Maps share link.');
+                                alert('Clipboard is empty.\n\nFirst copy the client\'s location pin:\n1. Open the WhatsApp location message\n2. Tap "View in Google Maps"\n3. Tap Share → Copy link\n\nThen tap this button again.');
                                 return;
                               }
                               const parsed = parseLocationInput(text);
-                              updateBooking(b.id, 'location', parsed.address);
                               if (parsed.lat && parsed.lng) {
+                                // Only add GPS coords — never touch the address the user typed
                                 updateBooking(b.id, 'lat', parsed.lat);
                                 updateBooking(b.id, 'lng', parsed.lng);
+                                alert(`✓ Pin saved at ${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}\n\nAddress field was NOT changed.`);
                               } else if (parsed.isShortLink) {
-                                alert('Short Google Maps link saved — but exact GPS coords couldn\'t be extracted.\n\nTIP: For precise pinning, open the link in Google Maps → long-press the pin → copy the coordinates → paste again.');
+                                alert('⚠️ Short Google Maps link — exact GPS coords couldn\'t be extracted.\n\nTIP: Open the link in Google Maps → long-press the pin → copy the coordinates → paste again.');
+                              } else {
+                                alert('No GPS coordinates found in the clipboard.\n\nMake sure you copied a Google Maps URL that contains coordinates.');
                               }
                             } catch (err) {
-                              alert('Could not read clipboard. Browser may be blocking it — try copying the text and pasting manually in the location field.');
+                              alert('Could not read clipboard.');
                             }
                           }}
                           style={{ padding: '6px 8px', background: '#25D366', borderColor: '#25D366', color: 'white' }}
@@ -2192,19 +2187,78 @@ function ClientsView({ clients, saveClients, colors, allBookings, exportClientsE
               <Field label="Phone"><input className="input" value={editing.phone} onChange={e => setEditing({ ...editing, phone: e.target.value })} placeholder="+971 50 ..." /></Field>
               <Field label="Address">
                 <textarea className="input" value={editing.address} onChange={e => setEditing({ ...editing, address: e.target.value })} placeholder="Apt 101, Building Name, Area, Abu Dhabi" rows="2" style={{ resize: 'vertical' }} />
+                <div style={{ marginTop: '4px', fontSize: '10.5px', color: colors.ink + '77' }}>
+                  Type freely — apartment number, building name, street. This text is yours and never changes when you add a pin.
+                </div>
               </Field>
-              <Field label="Pin Location on Map">
-                <button type="button" className="btn" onClick={() => setShowPinPicker(true)} style={{ background: editing.lat ? colors.accentLight : 'white', borderColor: editing.lat ? colors.accent : colors.border, justifyContent: 'flex-start', width: '100%' }}>
-                  <MapPin size={14} style={{ color: editing.lat ? colors.accent : colors.ink + '99' }} />
-                  {editing.lat ? `📍 Pinned at ${editing.lat.toFixed(5)}, ${editing.lng.toFixed(5)}` : 'Click to pin location on map'}
-                </button>
-                {editing.lat && (
-                  <div style={{ display: 'flex', gap: '6px', marginTop: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
-                    <a href={`https://www.google.com/maps/?q=${editing.lat},${editing.lng}`} target="_blank" rel="noreferrer" style={{ fontSize: '11px', color: colors.accent, fontWeight: 600 }}>
-                      🗺️ View in Google Maps
+              {/* ===== DEDICATED LOCATION PIN LINK FIELD =====
+                  Paste a Google Maps URL / coordinates the client shared on WhatsApp.
+                  Only lat/lng is extracted — the Address field above is never touched. */}
+              <Field label="📍 Location Pin Link (paste from WhatsApp / Google Maps)">
+                <textarea
+                  className="input"
+                  value={editing.pinLink || ''}
+                  placeholder="Paste a Google Maps link or coordinates here — e.g. https://maps.app.goo.gl/… or 24.4539, 54.3773"
+                  rows="2"
+                  style={{ resize: 'vertical', fontSize: '12px' }}
+                  onChange={e => {
+                    const val = e.target.value;
+                    const parsed = parseLocationInput(val);
+                    if (parsed.lat && parsed.lng) {
+                      // Save the link text AND extract coords — never touch the address
+                      setEditing({ ...editing, pinLink: val, lat: parsed.lat, lng: parsed.lng });
+                    } else {
+                      setEditing({ ...editing, pinLink: val });
+                    }
+                  }}
+                />
+                <div style={{ display: 'flex', gap: '6px', marginTop: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ background: '#25D366', borderColor: '#25D366', color: 'white', fontSize: '11px', padding: '5px 10px' }}
+                    onClick={async () => {
+                      try {
+                        const text = await navigator.clipboard.readText();
+                        if (!text) {
+                          alert('Clipboard is empty.\n\nHow to get a location pin link from a client:\n1. On WhatsApp, open the location the client shared\n2. Tap "View in Google Maps"\n3. Tap Share → Copy link\n4. Come back here and tap this button');
+                          return;
+                        }
+                        const parsed = parseLocationInput(text);
+                        if (parsed.lat && parsed.lng) {
+                          setEditing({ ...editing, pinLink: text, lat: parsed.lat, lng: parsed.lng });
+                          alert(`✓ Pin saved at ${parsed.lat.toFixed(5)}, ${parsed.lng.toFixed(5)}\n\nAddress field was NOT changed.`);
+                        } else if (parsed.isShortLink) {
+                          setEditing({ ...editing, pinLink: text });
+                          alert('⚠️ Short link saved but exact GPS could not be extracted.\n\nTIP: Open the link in Google Maps → long-press the pin → copy the coordinates (like 24.4539, 54.3773) → paste again.');
+                        } else {
+                          alert('No GPS coordinates found in the clipboard.\n\nMake sure you copied a Google Maps URL that contains coordinates.');
+                        }
+                      } catch (err) {
+                        alert('Could not read clipboard. Paste the link directly into the field above.');
+                      }
+                    }}
+                  >
+                    📱 Paste from clipboard
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ fontSize: '11px', padding: '5px 10px' }}
+                    onClick={() => setShowPinPicker(true)}
+                  >
+                    🗺️ Pick on map
+                  </button>
+                </div>
+                {editing.lat && editing.lng && (
+                  <div style={{ marginTop: '8px', padding: '8px 10px', background: '#ECFDF5', border: '1px solid #A7F3D0', borderRadius: '6px', fontSize: '12px', color: '#065F46', display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <span style={{ fontWeight: 700 }}>✓ Pinned</span>
+                    <span style={{ fontFamily: 'JetBrains Mono, monospace', fontSize: '11px' }}>{editing.lat.toFixed(5)}, {editing.lng.toFixed(5)}</span>
+                    <a href={`https://www.google.com/maps/?q=${editing.lat},${editing.lng}`} target="_blank" rel="noreferrer" style={{ color: colors.accent, fontWeight: 600, fontSize: '11px', marginLeft: 'auto' }}>
+                      🗺️ View
                     </a>
-                    <button type="button" className="btn btn-sm btn-danger" onClick={() => setEditing({ ...editing, lat: null, lng: null })} style={{ padding: '3px 8px', fontSize: '10px' }}>
-                      <X size={10} /> Remove pin
+                    <button type="button" className="btn btn-sm btn-danger" onClick={() => setEditing({ ...editing, lat: null, lng: null, pinLink: '' })} style={{ padding: '3px 8px', fontSize: '10px' }}>
+                      <X size={10} /> Remove
                     </button>
                   </div>
                 )}
@@ -2228,8 +2282,10 @@ function ClientsView({ clients, saveClients, colors, allBookings, exportClientsE
           initialLat={editing.lat}
           initialLng={editing.lng}
           initialAddress={editing.address}
-          onSave={(lat, lng, address) => {
-            setEditing({ ...editing, lat, lng, address: address || editing.address });
+          onSave={(lat, lng /*, address */) => {
+            // Intentionally IGNORE the picker's reverse-geocoded address.
+            // The user's own typed address stays exactly as they wrote it.
+            setEditing({ ...editing, lat, lng });
             setShowPinPicker(false);
           }}
           onClose={() => setShowPinPicker(false)}
