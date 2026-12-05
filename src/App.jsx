@@ -1700,7 +1700,7 @@ export default function CleaningApp() {
         {view === 'input' && <InputView bookings={bookings} bookingsWithCalc={bookingsWithCalc} updateBooking={updateBooking} addBooking={addBooking} removeBooking={removeBooking} clearDay={clearDay} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} activeCleaners={activeCleaners} allCleaners={allCleaners} clients={clients} saveClients={saveClients} setClientPickerFor={setClientPickerFor} setBookingPinFor={setBookingPinFor} contracts={contracts} generateFromContracts={generateFromContracts} exportEverythingExcel={exportEverythingExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
         {view === 'plan' && <PlanView allBookings={allBookingsWithDate} bookings={bookings} setBookings={setBookings} date={date} formatDate={formatDate} colors={colors} clients={clients} allCleaners={allCleaners} />}
         {view === 'deployment' && <DeploymentView byCleaner={byCleaner} CLEANERS={allCleaners} date={date} formatDate={formatDate} colors={colors} printPage={printPage} isAdminMode={isAdminMode} loadDate={loadDate} />}
-        {view === 'report' && <ReportView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} printPage={printPage} exportCSV={exportCSV} exportDailyReportExcel={exportDailyReportExcel} isAdminMode={isAdminMode} />}
+        {view === 'report' && <ReportView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} printPage={printPage} exportCSV={exportCSV} exportDailyReportExcel={exportDailyReportExcel} isAdminMode={isAdminMode} loadDate={loadDate} />}
         {view === 'clients' && <ClientsView clients={clients} saveClients={saveClients} colors={colors} allBookings={allBookingsWithDate} exportClientsExcel={exportClientsExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
         {view === 'cleaners' && <CleanersView cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} CLEANERS={CLEANERS} PAYROLL_ROSTER={PAYROLL_ROSTER} colors={colors} isAdminMode={isAdminMode} />}
         {view === 'staff-links' && <StaffLinksView allCleaners={allCleaners} cleanerProfiles={cleanerProfiles} saveCleanerProfiles={saveCleanerProfiles} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} isAdminMode={isAdminMode} />}
@@ -2697,12 +2697,69 @@ function ContractsView({ contracts, saveContracts, clients, colors, CLEANERS, al
 
 function EarningsView({ allBookings, CLEANERS, colors, exportEarningsExcel, isAdminMode }) {
   const [period, setPeriod] = useState('month');
-  const now = new Date();
-  const filterStart = new Date();
-  if (period === 'week') filterStart.setDate(now.getDate() - 7);
-  else if (period === 'month') filterStart.setDate(1);
-  else filterStart.setFullYear(2000);
-  const filtered = allBookings.filter(b => new Date(b.date) >= filterStart);
+  // Offset from "current": 0 = this period, -1 = previous period, +1 = next, etc.
+  // Lets the user swipe or click arrows to look at past/future periods.
+  const [periodOffset, setPeriodOffset] = useState(0);
+
+  // Compute the date window based on period + offset
+  const { filterStart, filterEnd, periodLabel } = React.useMemo(() => {
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (period === 'week') {
+      const base = new Date(today);
+      base.setDate(today.getDate() + periodOffset * 7);
+      const start = new Date(base);
+      start.setDate(base.getDate() - 6);           // 7-day window ending on base
+      const end = new Date(base);
+      end.setHours(23, 59, 59, 999);
+      const label = periodOffset === 0
+        ? 'Last 7 days'
+        : `7 days ending ${end.toISOString().slice(0, 10)}`;
+      return { filterStart: start, filterEnd: end, periodLabel: label };
+    }
+    if (period === 'month') {
+      const y = today.getFullYear();
+      const m = today.getMonth() + periodOffset;
+      const start = new Date(y, m, 1);
+      const end = new Date(y, m + 1, 0, 23, 59, 59, 999);
+      const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+      const label = `${months[start.getMonth()]} ${start.getFullYear()}`;
+      return { filterStart: start, filterEnd: end, periodLabel: label };
+    }
+    // all
+    return { filterStart: new Date(2000, 0, 1), filterEnd: new Date(2099, 11, 31), periodLabel: 'All time' };
+  }, [period, periodOffset]);
+
+  const filtered = allBookings.filter(b => {
+    const d = new Date(b.date);
+    return d >= filterStart && d <= filterEnd;
+  });
+
+  // Reset offset to 0 when the user changes the period type (otherwise offsets drift)
+  const changePeriod = (p) => { setPeriod(p); setPeriodOffset(0); };
+
+  // ============ PERIOD NAVIGATION (swipe + buttons) ============
+  const shift = (dir) => {
+    if (period === 'all') return;
+    setPeriodOffset(prev => prev + dir);
+  };
+  const goPrev = () => shift(-1);
+  const goNext = () => shift(+1);
+  const touchStart = React.useRef(null);
+  const onTouchStart = (e) => {
+    const t = e.touches[0];
+    touchStart.current = { x: t.clientX, y: t.clientY };
+  };
+  const onTouchEnd = (e) => {
+    if (!touchStart.current) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - touchStart.current.x;
+    const dy = t.clientY - touchStart.current.y;
+    touchStart.current = null;
+    if (Math.abs(dy) > 40) return;
+    if (Math.abs(dx) < 50) return;
+    if (dx < 0) goNext(); else goPrev();
+  };
 
   const stats = CLEANERS.map(name => {
     const jobs = filtered.filter(b => b.cleaner === name);
@@ -2719,21 +2776,36 @@ function EarningsView({ allBookings, CLEANERS, colors, exportEarningsExcel, isAd
   const grandTotal = stats.reduce((s, x) => s + x.revenue, 0);
   const grandHours = stats.reduce((s, x) => s + x.hours, 0);
   const maxRevenue = Math.max(1, ...stats.map(s => s.revenue));
-  const periodLabel = period === 'week' ? 'Last 7 days' : period === 'month' ? 'This month' : 'All time';
 
   return (
-    <div>
+    <div onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
         <div>
           <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Cleaner Earnings Report</h2>
-          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>{periodLabel} · {filtered.length} total jobs</p>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>👆 Swipe left/right · or use the arrows to change {period === 'all' ? 'period' : period}</p>
         </div>
         <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', gap: '4px', background: 'white', borderRadius: '8px', padding: '4px', border: `1px solid ${colors.border}` }}>
             {[['week', 'Week'], ['month', 'Month'], ['all', 'All time']].map(([k, lbl]) => (
-              <button key={k} className={`btn btn-sm ${period === k ? 'btn-primary' : ''}`} onClick={() => setPeriod(k)} style={{ border: 'none' }}>{lbl}</button>
+              <button key={k} className={`btn btn-sm ${period === k ? 'btn-primary' : ''}`} onClick={() => changePeriod(k)} style={{ border: 'none' }}>{lbl}</button>
             ))}
           </div>
+          {period !== 'all' && (
+            <div style={{ display: 'flex', gap: '4px', alignItems: 'center' }}>
+              <button className="btn" onClick={goPrev} title={`Previous ${period}`} style={{ padding: '7px 12px', fontWeight: 700 }}>◀</button>
+              <div style={{
+                padding: '7px 14px', background: colors.soft, border: `1px solid ${colors.border}`,
+                borderRadius: '8px', fontSize: '13px', fontWeight: 700, minWidth: '170px',
+                textAlign: 'center', fontFamily: 'JetBrains Mono, monospace'
+              }}>
+                {periodLabel}
+              </div>
+              <button className="btn" onClick={goNext} title={`Next ${period}`} style={{ padding: '7px 12px', fontWeight: 700 }}>▶</button>
+              {periodOffset !== 0 && (
+                <button className="btn btn-sm" onClick={() => setPeriodOffset(0)} title="Jump to current period" style={{ padding: '7px 10px', fontSize: '12px' }}>Today</button>
+              )}
+            </div>
+          )}
           {filtered.length > 0 && !isAdminMode && <button className="btn btn-primary" onClick={() => exportEarningsExcel(period, filtered)}><FileSpreadsheet size={14} /> Excel</button>}
         </div>
       </div>
@@ -2895,18 +2967,20 @@ function PendingView({ allBookings, savedDays, setSavedDays, bookings, setBookin
 
   // Actually apply the payment when the user confirms in the modal.
   // Now handles multi-date bulk payments by grouping items by their booking date.
-  const confirmPayment = async ({ paymentType, amountReceived, keepOriginalMethod }) => {
+  const confirmPayment = async ({ paymentType, amountReceived, keepOriginalMethod, paymentDate }) => {
     if (!payModal) return;
     const ids = new Set(payModal.items.map(i => i.id));
     const dates = payModal.dates || [];
     const owed = payModal.owedAmount;
     const received = Number(amountReceived) || owed;
     const overpayment = received - owed;
+    const paidOn = paymentDate || new Date().toISOString().slice(0, 10);
 
     // Build the updater. If "keep original method" is on (bulk case), don't overwrite paymentType.
+    // Always save the payment date (paidDate) so historical/backdated payments are accurate.
     const applyUpdate = (list) => list.map(b => {
       if (!ids.has(b.id)) return b;
-      const patch = { paymentStatus: 'PAID' };
+      const patch = { paymentStatus: 'PAID', paidDate: paidOn };
       if (!keepOriginalMethod) patch.paymentType = paymentType;
       return { ...b, ...patch };
     });
@@ -3280,6 +3354,9 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
   const [paymentType, setPaymentType] = useState(modal.defaultType || 'CASH');
   const [keepOriginalMethod, setKeepOriginalMethod] = useState(isBulk && hasMixedTypes);
   const [amountReceived, setAmountReceived] = useState(String(modal.owedAmount));
+  // Payment date — defaults to today. Lets the user record a payment that
+  // actually happened on a previous day (common when logging after the fact).
+  const [paymentDate, setPaymentDate] = useState(() => new Date().toISOString().slice(0, 10));
   const owed = modal.owedAmount;
   const received = Number(amountReceived) || 0;
   const diff = received - owed;
@@ -3379,7 +3456,7 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
           )}
         </label>
 
-        <label style={{ display: 'block', marginBottom: '16px' }}>
+        <label style={{ display: 'block', marginBottom: '14px' }}>
           <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600, marginBottom: '6px' }}>Amount actually received (AED)</div>
           <input
             type="number"
@@ -3396,6 +3473,32 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
           </div>
         </label>
 
+        {/* ===== PAYMENT DATE =====
+            Defaults to today. User can backdate when recording after the fact. */}
+        <label style={{ display: 'block', marginBottom: '16px' }}>
+          <div style={{ fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.05em', color: colors.ink + '99', fontWeight: 600, marginBottom: '6px' }}>
+            📅 Payment date
+          </div>
+          <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+            <input
+              type="date"
+              value={paymentDate}
+              onChange={e => setPaymentDate(e.target.value)}
+              style={{ padding: '10px', border: `1px solid ${colors.border}`, borderRadius: '8px', fontSize: '14px', fontWeight: 600, fontFamily: 'inherit', outline: 'none', flex: 1, minWidth: '160px' }}
+            />
+            <button
+              type="button"
+              onClick={() => setPaymentDate(new Date().toISOString().slice(0, 10))}
+              style={{ padding: '10px 14px', border: `1px solid ${colors.border}`, background: 'white', borderRadius: '8px', fontSize: '12px', fontWeight: 600, cursor: 'pointer' }}
+            >
+              Today
+            </button>
+          </div>
+          <div style={{ fontSize: '11px', color: colors.ink + '77', marginTop: '6px' }}>
+            The day the client actually paid. Saved on every job being marked paid.
+          </div>
+        </label>
+
         {diff !== 0 && received > 0 && !modal.multiClient && (
           <div style={{ padding: '10px 12px', background: diff > 0 ? '#DCFCE7' : '#FEF3C7', borderRadius: '8px', marginBottom: '14px', fontSize: '13px', color: diff > 0 ? '#166534' : '#92400E' }}>
             {diff > 0 ? (
@@ -3409,7 +3512,7 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
         <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end' }}>
           <button onClick={onClose} style={{ padding: '10px 18px', border: `1px solid ${colors.border}`, background: 'white', borderRadius: '8px', fontSize: '13px', fontWeight: 600, cursor: 'pointer' }}>Cancel</button>
           <button
-            onClick={() => onConfirm({ paymentType, amountReceived: Number(amountReceived), keepOriginalMethod })}
+            onClick={() => onConfirm({ paymentType, amountReceived: Number(amountReceived), keepOriginalMethod, paymentDate })}
             className="btn btn-primary"
             style={{ padding: '10px 22px', fontSize: '13px' }}
             disabled={received <= 0}
@@ -3911,20 +4014,54 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
   );
 }
 
-function ReportView({ bookingsWithCalc, date, formatDate, colors, totalRevenue, totalHours, cashTotal, onlineTotal, printPage, exportCSV, exportDailyReportExcel, isAdminMode }) {
+function ReportView({ bookingsWithCalc, date, formatDate, colors, totalRevenue, totalHours, cashTotal, onlineTotal, printPage, exportCSV, exportDailyReportExcel, isAdminMode, loadDate }) {
   const dayNum = new Date(date).getDate();
   const paidTotal = bookingsWithCalc.filter(b => b.paymentStatus === 'PAID').reduce((s, b) => s + b.total, 0);
   const pendingTotal = bookingsWithCalc.filter(b => b.paymentStatus !== 'PAID' && b.paymentStatus !== 'CANCELLED').reduce((s, b) => s + b.total, 0);
 
+  // ============ DAY NAVIGATION (swipe + buttons) ============
+  const shiftDate = (days) => {
+    if (!loadDate) return;
+    const d = new Date(date);
+    d.setDate(d.getDate() + days);
+    loadDate(d.toISOString().slice(0, 10));
+  };
+  const goPrev = () => shiftDate(-1);
+  const goNext = () => shiftDate(1);
+  const touchStart = React.useRef(null);
+  const onTouchStart = (e) => {
+    const t = e.touches[0];
+    touchStart.current = { x: t.clientX, y: t.clientY };
+  };
+  const onTouchEnd = (e) => {
+    if (!touchStart.current) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - touchStart.current.x;
+    const dy = t.clientY - touchStart.current.y;
+    touchStart.current = null;
+    if (Math.abs(dy) > 40) return;
+    if (Math.abs(dx) < 50) return;
+    if (dx < 0) goNext(); else goPrev();
+  };
+
   return (
-    <div>
-      <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px' }}>
+    <div onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
+      <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '20px', flexWrap: 'wrap', gap: '12px' }}>
         <div>
           <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Daily Report</h2>
-          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>End-of-day summary</p>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>👆 Swipe left/right · or use the arrows to change day</p>
         </div>
-        <div style={{ display: 'flex', gap: '8px' }}>
-          {!isAdminMode && <button className="btn" onClick={exportCSV}><Download size={14} /> CSV</button>}
+        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button className="btn" onClick={goPrev} title="Previous day" style={{ padding: '8px 12px', fontWeight: 700 }}>◀ Prev</button>
+          <div style={{
+            padding: '8px 14px', background: colors.soft, border: `1px solid ${colors.border}`,
+            borderRadius: '8px', fontSize: '13px', fontWeight: 700, minWidth: '180px',
+            textAlign: 'center', fontFamily: 'JetBrains Mono, monospace'
+          }}>
+            {formatDate(date)}
+          </div>
+          <button className="btn" onClick={goNext} title="Next day" style={{ padding: '8px 12px', fontWeight: 700 }}>Next ▶</button>
+          {!isAdminMode && <button className="btn" onClick={exportCSV} style={{ marginLeft: '6px' }}><Download size={14} /> CSV</button>}
           {!isAdminMode && <button className="btn btn-primary" onClick={exportDailyReportExcel}><FileSpreadsheet size={14} /> Excel</button>}
           <button className="btn" onClick={printPage}><Printer size={14} /> Print</button>
         </div>
