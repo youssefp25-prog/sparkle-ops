@@ -3631,6 +3631,21 @@ function PlanView({ allBookings, bookings, setBookings, date, formatDate, colors
   );
 }
 
+// Pastel background color for a booking cell, derived from the client name.
+// Same client name → same color, so a job shared across two cleaners (like
+// "Mathnasium School" on Sara + Christin) is immediately visible as paired.
+// Empty / missing names fall back to white.
+function clientColor(name) {
+  if (!name) return 'white';
+  const key = name.trim().toLowerCase();
+  if (!key) return 'white';
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) | 0;
+  const hue = Math.abs(hash) % 360;
+  // Pastel: high lightness + moderate saturation. Readable text on top.
+  return `hsl(${hue}, 65%, 90%)`;
+}
+
 function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPage, loadDate }) {
   // Build the list of cleaners to render as columns:
   //   1) First, cleaners from the known roster who have bookings today (keeps familiar order)
@@ -3791,7 +3806,7 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
             <table className="grid-table" style={{ margin: 0, tableLayout: 'auto' }}>
               <thead>
                 <tr>
-                  <th className="display-font" style={{ width: '58px', background: colors.headerGreen, color: 'white', fontSize: '11px', padding: '6px' }}>Period</th>
+                  <th className="display-font" style={{ width: '70px', background: colors.headerGreen, color: 'white', fontSize: '11px', padding: '6px' }}>Period</th>
                   {displayCleaners.map(c => <th key={c} className="display-font" style={{ fontSize: '12px', padding: '7px 4px' }}>{c}</th>)}
                 </tr>
               </thead>
@@ -3805,34 +3820,44 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
                         <td
                           rowSpan={effectiveRows}
                           style={{
-                            background: `linear-gradient(180deg, ${p.bgStart} 0%, ${p.bgEnd} 100%)`,
+                            background: `linear-gradient(135deg, ${p.bgStart} 0%, ${p.bgEnd} 100%)`,
                             color: p.ink,
                             borderLeft: `4px solid ${p.border}`,
                             border: `1px solid ${p.border}`,
                             textAlign: 'center',
                             verticalAlign: 'middle',
                             padding: '8px 4px',
-                            width: '58px',
-                            minWidth: '58px',
+                            width: '70px',
+                            minWidth: '70px',
                           }}
                         >
+                          {/* Horizontal stacked label — no rotation, readable at a glance */}
+                          <div style={{ fontSize: '18px', lineHeight: 1 }}>{p.emoji}</div>
                           <div style={{
-                            writingMode: 'vertical-rl',
-                            transform: 'rotate(180deg)',
-                            display: 'inline-flex',
-                            flexDirection: 'column',
-                            alignItems: 'center',
-                            gap: '4px',
+                            marginTop: '4px',
+                            fontSize: '11px',
+                            fontWeight: 800,
+                            letterSpacing: '0.04em',
+                            textTransform: 'uppercase',
+                            lineHeight: 1.1
+                          }}>{p.label}</div>
+                          <div style={{
+                            marginTop: '3px',
+                            fontSize: '10px',
+                            fontWeight: 600,
+                            opacity: 0.85,
+                            fontFamily: 'JetBrains Mono, monospace'
+                          }}>{p.time}</div>
+                          <div style={{
+                            marginTop: '5px',
+                            fontSize: '9.5px',
                             fontWeight: 700,
-                            lineHeight: 1.1,
-                          }}>
-                            <span style={{ fontSize: '14px' }}>{p.emoji}</span>
-                            <span style={{ fontSize: '11px', letterSpacing: '0.06em', textTransform: 'uppercase' }}>{p.label}</span>
-                            <span style={{ fontSize: '9.5px', fontWeight: 600, opacity: 0.8 }}>{p.time}</span>
-                            <span style={{ fontSize: '9px', fontWeight: 700, padding: '1px 5px', background: 'white', borderRadius: '8px', color: p.ink }}>
-                              {p.total} {p.total === 1 ? 'job' : 'jobs'}
-                            </span>
-                          </div>
+                            padding: '2px 7px',
+                            background: 'white',
+                            borderRadius: '10px',
+                            color: p.ink,
+                            display: 'inline-block'
+                          }}>{p.total} {p.total === 1 ? 'job' : 'jobs'}</div>
                         </td>
                       )}
                       {p.rows === 0 ? (
@@ -3843,12 +3868,21 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
                         displayCleaners.map(cleaner => {
                           const job = p.byC[cleaner][rowIdx];
                           if (!job) return <td key={cleaner} className="deployment-cell" style={{ background: '#fafafa', padding: '5px' }}></td>;
+                          // Background: pastel based on client name (shared clients share color).
+                          // Materials jobs get a visible left-border accent instead of overriding bg.
+                          const cellBg = clientColor(job.clientName);
+                          const cellStyle = {
+                            background: cellBg,
+                            padding: '5px 6px',
+                            position: 'relative',
+                            borderLeft: job.withMaterials ? `3px solid ${colors.accent}` : undefined,
+                          };
                           return (
-                            <td key={cleaner} className="deployment-cell" style={{ background: job.withMaterials ? colors.cellMaterials : 'white', padding: '5px 6px' }}>
-                              <div style={{ fontWeight: 700, fontSize: '12px', marginBottom: '2px', lineHeight: 1.2 }}>{job.clientName}</div>
-                              <div style={{ fontSize: '10px', lineHeight: 1.25, color: '#444' }}>{job.location}</div>
+                            <td key={cleaner} className="deployment-cell" style={cellStyle}>
+                              <div style={{ fontWeight: 700, fontSize: '12px', marginBottom: '2px', lineHeight: 1.2, color: '#1A1A1A' }}>{job.clientName}</div>
+                              <div style={{ fontSize: '10px', lineHeight: 1.25, color: '#333' }}>{job.location}</div>
                               {job.withMaterials && <div style={{ fontSize: '9px', color: colors.accent, fontWeight: 700, marginTop: '2px' }}>w/ mat</div>}
-                              <div className="mono" style={{ fontSize: '11px', fontWeight: 600, marginTop: '3px' }}>{job.timing}</div>
+                              <div className="mono" style={{ fontSize: '11px', fontWeight: 600, marginTop: '3px', color: '#1A1A1A' }}>{job.timing}</div>
                               <div className="mono" style={{ fontSize: '11px', fontWeight: 700, color: colors.priceRed, marginTop: '2px' }}>({job.total.toFixed(0)} AED/{job.paymentType === 'CASH' ? 'C' : 'O'})</div>
                             </td>
                           );
@@ -3867,8 +3901,9 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
             <div style={{ fontSize: '11px' }}>Add bookings in the <strong>Bookings</strong> tab.</div>
           </div>
         )}
-        <div style={{ marginTop: '12px', fontSize: '10.5px', color: colors.ink + '99', display: 'flex', gap: '16px' }}>
-          <span><span style={{ display: 'inline-block', width: '10px', height: '10px', background: colors.cellMaterials, marginRight: '4px', verticalAlign: 'middle', border: '1px solid #ccc' }}></span> With materials</span>
+        <div style={{ marginTop: '12px', fontSize: '10.5px', color: colors.ink + '99', display: 'flex', gap: '16px', flexWrap: 'wrap' }}>
+          <span><span style={{ display: 'inline-block', width: '4px', height: '12px', background: colors.accent, marginRight: '4px', verticalAlign: 'middle' }}></span> With materials (green bar on the left)</span>
+          <span>🎨 Same pastel color = same client (shared across cleaners)</span>
           <span>O = Online · C = Cash</span>
         </div>
       </div>
