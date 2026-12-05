@@ -144,6 +144,8 @@ export default function CleaningApp() {
   // payroll: { [monthKey]: { [cleanerName]: { salary, deductions: [{amount, reason, date}], bonuses: [{amount, reason, date}], attendance: { [dateISO]: 'present' | 'absent' | 'half' }, workingHours: number, notes } } }
   // monthKey format: 'YYYY-MM' (e.g. '2026-04')
   const [payroll, setPayroll] = useState({});
+  // staffSalaries: { [monthKey]: { entries: [{id, name, joiningDate, daysWorked, monthlySalary, divisor, cashAdvance, notes}], divisor } }
+  const [staffSalaries, setStaffSalaries] = useState({});
   // clientCredits: { [clientName]: { balance: number, history: [{date, amount, note, type: 'credit'|'debit'}] } }
   const [clientCredits, setClientCredits] = useState({});
   // cleanerProfiles: { [cleanerName]: { phone, status, workingDays:[bool,bool,...], hoursStart, hoursEnd, skills, areas, ratePerHour, salaryPerMonth } }
@@ -233,6 +235,8 @@ export default function CleaningApp() {
         if (expensesRaw) setExpenses(JSON.parse(expensesRaw));
         const payrollRaw = localStorage.getItem('sparkle_payroll');
         if (payrollRaw) setPayroll(JSON.parse(payrollRaw));
+        const salariesRaw = localStorage.getItem('sparkle_staff_salaries');
+        if (salariesRaw) setStaffSalaries(JSON.parse(salariesRaw));
         const creditsRaw = localStorage.getItem('sparkle_client_credits');
         if (creditsRaw) setClientCredits(JSON.parse(creditsRaw));
         const profilesRaw = localStorage.getItem('sparkle_cleaner_profiles');
@@ -604,6 +608,12 @@ export default function CleaningApp() {
     try { localStorage.setItem('sparkle_payroll', JSON.stringify(next)); } catch (e) {}
   };
 
+  // Staff salaries are saved to localStorage (no cloud table yet)
+  const saveStaffSalaries = (next) => {
+    setStaffSalaries(next);
+    try { localStorage.setItem('sparkle_staff_salaries', JSON.stringify(next)); } catch (e) {}
+  };
+
   // Client credits are saved only to localStorage (no cloud table yet)
   const saveClientCredits = (next) => {
     setClientCredits(next);
@@ -763,6 +773,12 @@ export default function CleaningApp() {
 
   const allBookingsWithDate = [];
   Object.entries(savedDays).forEach(([d, data]) => {
+    // SKIP the saved snapshot for TODAY'S date — the live bookings state is the
+    // source of truth for the current day. It already includes any unsaved edits,
+    // so pulling from savedDays would either DUPLICATE (if we also add live below)
+    // or HIDE unsaved bookings (the old bug: user saves day, then adds a new
+    // booking, Pending can't see it). Always trust the live bookingsWithCalc.
+    if (d === date) return;
     data.bookings.forEach(b => {
       if (b.clientName || b.location) {
         const hrs = parseHours(b.timing);
@@ -770,7 +786,10 @@ export default function CleaningApp() {
       }
     });
   });
-  if (!savedDays[date]) bookingsWithCalc.forEach(b => allBookingsWithDate.push({ ...b, date }));
+  // ALWAYS add the current day from the live state — never from savedDays. This
+  // guarantees any booking added after Save Day (or edited after) is visible to
+  // Pending Payments, Earnings, Monthly Report, Clients stats, etc.
+  bookingsWithCalc.forEach(b => allBookingsWithDate.push({ ...b, date }));
 
   const formatDate = (d) => new Date(d).toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' });
   const formatDateShort = (d) => new Date(d).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
@@ -1672,6 +1691,7 @@ export default function CleaningApp() {
           <button className={`tab ${view === 'driver' ? 'active' : ''}`} onClick={() => setView('driver')}><Truck size={15} /> Driver</button>
           <button className={`tab ${view === 'invoices' ? 'active' : ''}`} onClick={() => setView('invoices')}><Receipt size={15} /> Invoices</button>
           <button className={`tab ${view === 'expenses' ? 'active' : ''}`} onClick={() => setView('expenses')}><Wallet size={15} /> Expenses</button>
+          {!isAdminMode && <button className={`tab ${view === 'salaries' ? 'active' : ''}`} onClick={() => setView('salaries')}><DollarSign size={15} /> Salaries</button>}
           {!isAdminMode && <button className={`tab ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}><Settings size={15} /> Settings</button>}
         </div>
       </div>
@@ -1711,6 +1731,7 @@ export default function CleaningApp() {
         {view === 'driver' && <DriverView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} cleanerHomes={cleanerHomes} saveCleanerHomes={saveCleanerHomes} officeAddress={officeAddress} saveOfficeAddress={saveOfficeAddress} CLEANER_COLORS={CLEANER_COLORS} CLEANERS={allCleaners} updateBooking={updateBooking} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} isAdminMode={isAdminMode} />}
         {view === 'invoices' && <InvoicesView allBookings={allBookingsWithDate} clients={clients} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} currentDate={date} currentBookings={bookings} savedDays={savedDays} isAdminMode={isAdminMode} />}
         {view === 'expenses' && <ExpensesView expenses={expenses} saveExpenses={saveExpenses} colors={colors} totalRevenue={totalRevenue} bookingsWithCalc={bookingsWithCalc} allBookings={allBookingsWithDate} payroll={payroll} savePayroll={savePayroll} PAYROLL_ROSTER={PAYROLL_ROSTER} cleanerProfiles={cleanerProfiles} isAdminMode={isAdminMode} />}
+        {view === 'salaries' && !isAdminMode && <StaffSalariesView staffSalaries={staffSalaries} saveStaffSalaries={saveStaffSalaries} allCleaners={allCleaners} cleanerProfiles={cleanerProfiles} companyInfo={companyInfo} colors={colors} />}
         {view === 'settings' && !isAdminMode && <SettingsView companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} cloudStatus={cloudStatus} lastSync={lastSync} bookings={bookings} savedDays={savedDays} clients={clients} contracts={contracts} cleanerHomes={cleanerHomes} officeAddress={officeAddress} expenses={expenses} setCloudStatus={setCloudStatus} setLastSync={setLastSync} isAdminMode={isAdminMode} />}
       </div>
 
@@ -5089,6 +5110,282 @@ function DriverSetupModal({ cleanerHomes, saveCleanerHomes, officeAddress, saveO
         <div style={{ display: 'flex', gap: '8px', justifyContent: 'flex-end', marginTop: '20px' }}>
           <button className="btn" onClick={onClose}>Cancel</button>
           <button className="btn btn-primary" onClick={save}><Save size={14} /> Save All</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ============================================================================
+// STAFF SALARIES VIEW — monthly salary calculation per staff member.
+// Formula: Monthly salary ÷ divisor days = Daily rate
+//          Gross = Days worked × Daily rate
+//          Net = Gross − Cash advance
+// Joining date is included in the days worked calculation (first day counts).
+// ============================================================================
+function StaffSalariesView({ staffSalaries, saveStaffSalaries, allCleaners, cleanerProfiles, companyInfo, colors }) {
+  const now = new Date();
+  const [year, setYear] = React.useState(now.getFullYear());
+  const [month, setMonth] = React.useState(now.getMonth());
+  const months = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+  const monthKey = `${year}-${String(month + 1).padStart(2, '0')}`;
+
+  // Number of days in this month — used both as a divisor hint and for "Full month" defaults
+  const daysInMonth = new Date(year, month + 1, 0).getDate();
+  const monthStart = `${monthKey}-01`;
+  const monthEnd = `${monthKey}-${String(daysInMonth).padStart(2, '0')}`;
+
+  // Compute days worked from joining date — joining date is INCLUDED.
+  // If joiningDate is empty or before this month, result = daysInMonth.
+  const computeDaysWorked = (joiningDate) => {
+    if (!joiningDate) return daysInMonth;
+    if (joiningDate <= monthStart) return daysInMonth;
+    if (joiningDate > monthEnd)   return 0;
+    const [, , d] = joiningDate.split('-').map(Number);
+    return daysInMonth - d + 1; // joining date is included
+  };
+
+  // The month bucket. Default divisor = daysInMonth to keep "1800÷30 = 60" simple.
+  const monthData = staffSalaries[monthKey] || { entries: [], divisor: daysInMonth };
+  const divisor = monthData.divisor || daysInMonth;
+  const entries = monthData.entries || [];
+
+  const updateMonth = (patch) => {
+    saveStaffSalaries({ ...staffSalaries, [monthKey]: { ...monthData, ...patch } });
+  };
+  const updateEntry = (id, patch) => {
+    const next = entries.map(e => e.id === id ? { ...e, ...patch } : e);
+    updateMonth({ entries: next });
+  };
+  const removeEntry = (id) => {
+    if (!confirm('Delete this staff row for this month?')) return;
+    updateMonth({ entries: entries.filter(e => e.id !== id) });
+  };
+  const addEntry = () => {
+    const id = 's_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+    const newEntry = {
+      id, name: '', joiningDate: monthStart,
+      daysWorked: daysInMonth,
+      monthlySalary: 1800, cashAdvance: 0, notes: ''
+    };
+    updateMonth({ entries: [...entries, newEntry] });
+  };
+
+  // ONE-CLICK: populate from the active cleaner roster
+  const generateFromRoster = () => {
+    if (allCleaners.length === 0) { alert('No cleaners in the roster yet.'); return; }
+    const existingNames = new Set(entries.map(e => (e.name || '').toLowerCase()));
+    const newEntries = [];
+    allCleaners.forEach(name => {
+      if (existingNames.has(name.toLowerCase())) return; // already there
+      const profile = (cleanerProfiles || {})[name] || {};
+      const joiningDate = profile.joiningDate || monthStart;
+      const salary = Number(profile.salaryPerMonth) > 0 ? Number(profile.salaryPerMonth) : 1800;
+      newEntries.push({
+        id: 's_' + Date.now() + '_' + name.replace(/\s+/g, '_').toLowerCase(),
+        name,
+        joiningDate,
+        daysWorked: computeDaysWorked(joiningDate),
+        monthlySalary: salary,
+        cashAdvance: 0,
+        notes: joiningDate <= monthStart ? 'Full month' : 'Joining date included',
+      });
+    });
+    if (newEntries.length === 0) { alert('All current cleaners already have a row.'); return; }
+    updateMonth({ entries: [...entries, ...newEntries] });
+  };
+
+  // Totals
+  const rowGross = (e) => {
+    const dailyRate = (Number(e.monthlySalary) || 0) / divisor;
+    return Math.round((Number(e.daysWorked) || 0) * dailyRate * 100) / 100;
+  };
+  const rowNet = (e) => Math.max(0, rowGross(e) - (Number(e.cashAdvance) || 0));
+  const totalDays     = entries.reduce((s, e) => s + (Number(e.daysWorked) || 0), 0);
+  const totalGross    = entries.reduce((s, e) => s + rowGross(e), 0);
+  const totalAdvance  = entries.reduce((s, e) => s + (Number(e.cashAdvance) || 0), 0);
+  const totalNet      = entries.reduce((s, e) => s + rowNet(e), 0);
+
+  // ===== MONTH NAVIGATION (swipe + arrows) =====
+  const shift = (dir) => {
+    let m = month + dir;
+    let y = year;
+    while (m < 0)  { m += 12; y -= 1; }
+    while (m > 11) { m -= 12; y += 1; }
+    setMonth(m); setYear(y);
+  };
+  const touchStart = React.useRef(null);
+  const onTouchStart = (e) => {
+    const t = e.touches[0];
+    touchStart.current = { x: t.clientX, y: t.clientY };
+  };
+  const onTouchEnd = (e) => {
+    if (!touchStart.current) return;
+    const t = e.changedTouches[0];
+    const dx = t.clientX - touchStart.current.x;
+    const dy = t.clientY - touchStart.current.y;
+    touchStart.current = null;
+    if (Math.abs(dy) > 40) return;
+    if (Math.abs(dx) < 50) return;
+    if (dx < 0) shift(1); else shift(-1);
+  };
+
+  // ===== JPEG EXPORT =====
+  const exportRef = React.useRef(null);
+  const [exporting, setExporting] = React.useState(false);
+  const exportAsJpeg = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      if (!window.html2canvas) {
+        await new Promise((resolve, reject) => {
+          const s = document.createElement('script');
+          s.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
+          s.onload = resolve; s.onerror = () => reject(new Error('Could not load html2canvas'));
+          document.head.appendChild(s);
+        });
+      }
+      const canvas = await window.html2canvas(exportRef.current, { backgroundColor: '#ffffff', scale: 2, useCORS: true, logging: false });
+      const blob = await new Promise(r => canvas.toBlob(r, 'image/jpeg', 0.95));
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `salaries-${monthKey}.jpg`;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(a.href), 1500);
+    } catch (e) { alert('Export failed: ' + (e.message || '')); }
+    setExporting(false);
+  };
+
+  const printPage = () => window.print();
+
+  const sampleDailyRate = divisor > 0 ? (1800 / divisor).toFixed(0) : '—';
+
+  return (
+    <div onTouchStart={onTouchStart} onTouchEnd={onTouchEnd}>
+      {/* HEADER TOOLBAR */}
+      <div className="no-print" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+        <div>
+          <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Staff Salaries</h2>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>👆 Swipe left/right · or use the arrows to change month</p>
+        </div>
+        <div style={{ display: 'flex', gap: '6px', alignItems: 'center', flexWrap: 'wrap' }}>
+          <button className="btn" onClick={() => shift(-1)} title="Previous month" style={{ padding: '7px 12px', fontWeight: 700 }}>◀</button>
+          <div style={{ padding: '7px 14px', background: colors.soft, border: `1px solid ${colors.border}`, borderRadius: '8px', fontSize: '13px', fontWeight: 700, minWidth: '170px', textAlign: 'center' }}>
+            {months[month]} {year}
+          </div>
+          <button className="btn" onClick={() => shift(1)} title="Next month" style={{ padding: '7px 12px', fontWeight: 700 }}>▶</button>
+          <button className="btn" onClick={addEntry} style={{ marginLeft: '6px' }}><Plus size={14} /> Add staff</button>
+          <button className="btn" onClick={generateFromRoster} title="Add a row for every active cleaner not already in the list"><RefreshCw size={14} /> From roster</button>
+          <button className="btn" onClick={exportAsJpeg} disabled={exporting} style={{ background: '#10B981', borderColor: '#10B981', color: 'white', fontWeight: 700 }}>{exporting ? '…' : '🖼️'} JPEG</button>
+          <button className="btn btn-primary" onClick={printPage}><Printer size={14} /> Print</button>
+        </div>
+      </div>
+
+      {/* PRINTABLE / EXPORTABLE SHEET */}
+      <div ref={exportRef} style={{ background: 'white', padding: '24px', borderRadius: '8px', border: `1px solid ${colors.border}` }}>
+        {/* TITLE BLOCK */}
+        <div style={{ marginBottom: '18px', textAlign: 'center', borderBottom: `3px double ${colors.ink}`, paddingBottom: '12px' }}>
+          <div className="display-font" style={{ fontSize: '20px', fontWeight: 800, color: colors.accent, letterSpacing: '0.02em' }}>
+            {(companyInfo?.name || 'AR CLEANING AND MAINTENANCE SERVICES').toUpperCase()}
+          </div>
+          <div className="display-font" style={{ fontSize: '16px', fontWeight: 700, marginTop: '4px' }}>
+            {months[month].toUpperCase()} {year} — STAFF SALARY CALCULATION
+          </div>
+          <div style={{ fontSize: '12px', color: colors.ink + 'AA', marginTop: '6px' }}>
+            Monthly salary AED 1,800 ÷{' '}
+            <input
+              type="number"
+              min="1"
+              value={divisor}
+              onChange={e => updateMonth({ divisor: Number(e.target.value) || daysInMonth })}
+              className="no-print"
+              style={{ width: '44px', border: `1px solid ${colors.border}`, borderRadius: '4px', padding: '1px 4px', fontSize: '12px', fontFamily: 'inherit', textAlign: 'center' }}
+            />
+            <span className="print-only" style={{ display: 'none' }}>{divisor}</span>{' '}
+            days = AED {sampleDailyRate} per day | Joining date is included
+          </div>
+        </div>
+
+        {/* TABLE */}
+        <div style={{ overflowX: 'auto' }}>
+          <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12.5px' }}>
+            <thead>
+              <tr style={{ background: colors.headerGreen, color: 'white' }}>
+                <th style={{ padding: '9px 8px', textAlign: 'left', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Staff Name</th>
+                <th style={{ padding: '9px 8px', textAlign: 'center', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Joining Date</th>
+                <th style={{ padding: '9px 8px', textAlign: 'center', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Days Worked</th>
+                <th style={{ padding: '9px 8px', textAlign: 'right', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Daily Rate (AED)</th>
+                <th style={{ padding: '9px 8px', textAlign: 'right', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Gross Salary (AED)</th>
+                <th style={{ padding: '9px 8px', textAlign: 'right', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Cash Advance (AED)</th>
+                <th style={{ padding: '9px 8px', textAlign: 'right', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Net Salary (AED)</th>
+                <th style={{ padding: '9px 8px', textAlign: 'left', fontSize: '11px', textTransform: 'uppercase', letterSpacing: '0.04em' }}>Notes</th>
+                <th className="no-print" style={{ padding: '9px 6px', width: '36px' }}></th>
+              </tr>
+            </thead>
+            <tbody>
+              {entries.length === 0 ? (
+                <tr>
+                  <td colSpan="9" style={{ padding: '36px 20px', textAlign: 'center', color: colors.ink + '66', fontSize: '13px', background: '#fafafa' }}>
+                    No staff added for {months[month]} {year} yet. Click <strong>From roster</strong> to add every active cleaner, or <strong>Add staff</strong> for a single row.
+                  </td>
+                </tr>
+              ) : entries.map((e, idx) => {
+                const dailyRate = divisor > 0 ? (Number(e.monthlySalary) || 0) / divisor : 0;
+                const gross = rowGross(e);
+                const net = rowNet(e);
+                return (
+                  <tr key={e.id} style={{ borderBottom: `1px solid ${colors.border}`, background: idx % 2 === 0 ? 'white' : '#FAFAF7' }}>
+                    <td style={{ padding: '7px 8px' }}>
+                      <input className="input" value={e.name} onChange={ev => updateEntry(e.id, { name: ev.target.value })} placeholder="Name" style={{ width: '100%', fontSize: '13px', fontWeight: 600 }} />
+                      <div className="no-print" style={{ marginTop: '3px', fontSize: '10.5px', color: colors.ink + '88' }}>
+                        Base: <input type="number" min="0" value={e.monthlySalary} onChange={ev => updateEntry(e.id, { monthlySalary: Number(ev.target.value) || 0 })} style={{ width: '58px', border: `1px solid ${colors.border}`, borderRadius: '4px', padding: '1px 4px', fontSize: '10.5px', fontFamily: 'inherit' }} /> AED/mo
+                      </div>
+                    </td>
+                    <td style={{ padding: '7px 8px', textAlign: 'center' }}>
+                      <input type="date" className="input" value={e.joiningDate || ''} onChange={ev => {
+                        const jd = ev.target.value;
+                        // Auto-recompute days worked when joining date changes
+                        updateEntry(e.id, { joiningDate: jd, daysWorked: computeDaysWorked(jd) });
+                      }} style={{ width: '100%', fontSize: '12px' }} />
+                    </td>
+                    <td style={{ padding: '7px 8px', textAlign: 'center' }}>
+                      <input type="number" min="0" max={daysInMonth} className="input" value={e.daysWorked} onChange={ev => updateEntry(e.id, { daysWorked: Number(ev.target.value) || 0 })} style={{ width: '58px', textAlign: 'center', fontSize: '13px', fontWeight: 700 }} />
+                    </td>
+                    <td className="mono" style={{ padding: '7px 8px', textAlign: 'right', fontWeight: 600 }}>{dailyRate.toFixed(2)}</td>
+                    <td className="mono" style={{ padding: '7px 8px', textAlign: 'right', fontWeight: 700, color: colors.ink }}>{gross.toFixed(2)}</td>
+                    <td style={{ padding: '7px 8px', textAlign: 'right' }}>
+                      <input type="number" min="0" className="input" value={e.cashAdvance} onChange={ev => updateEntry(e.id, { cashAdvance: Number(ev.target.value) || 0 })} style={{ width: '80px', textAlign: 'right', fontSize: '13px', fontFamily: 'JetBrains Mono, monospace' }} />
+                    </td>
+                    <td className="mono" style={{ padding: '7px 8px', textAlign: 'right', fontWeight: 800, color: colors.accent, fontSize: '14px' }}>{net.toFixed(2)}</td>
+                    <td style={{ padding: '7px 8px' }}>
+                      <input className="input" value={e.notes || ''} onChange={ev => updateEntry(e.id, { notes: ev.target.value })} placeholder="e.g. Full month" style={{ width: '100%', fontSize: '12px' }} />
+                    </td>
+                    <td className="no-print" style={{ padding: '7px 6px', textAlign: 'center' }}>
+                      <button className="btn btn-danger btn-sm" onClick={() => removeEntry(e.id)} style={{ padding: '4px 6px' }} title="Delete row"><Trash2 size={12} /></button>
+                    </td>
+                  </tr>
+                );
+              })}
+
+              {entries.length > 0 && (
+                <tr style={{ background: colors.headerGreen, color: 'white', fontWeight: 800 }}>
+                  <td style={{ padding: '10px 8px', fontSize: '13px', letterSpacing: '0.04em' }}>TOTAL</td>
+                  <td></td>
+                  <td className="mono" style={{ padding: '10px 8px', textAlign: 'center', fontSize: '13px' }}>{totalDays}</td>
+                  <td></td>
+                  <td className="mono" style={{ padding: '10px 8px', textAlign: 'right', fontSize: '13px' }}>{totalGross.toFixed(2)}</td>
+                  <td className="mono" style={{ padding: '10px 8px', textAlign: 'right', fontSize: '13px' }}>{totalAdvance.toFixed(2)}</td>
+                  <td className="mono" style={{ padding: '10px 8px', textAlign: 'right', fontSize: '15px', color: colors.gold }}>{totalNet.toFixed(2)}</td>
+                  <td></td>
+                  <td className="no-print"></td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        <div style={{ marginTop: '14px', fontSize: '11px', color: colors.ink + '99', lineHeight: 1.6 }}>
+          Gross = <strong>Days worked × Daily rate</strong> · Net = <strong>Gross − Cash advance</strong> · Joining date is <strong>included</strong> in the days count.
         </div>
       </div>
     </div>
