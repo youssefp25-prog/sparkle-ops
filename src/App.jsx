@@ -5223,14 +5223,17 @@ function StaffSalariesView({ staffSalaries, saveStaffSalaries, allCleaners, clea
       });
     });
 
-    // 2) Cleaners from the active roster — days worked pulled from Deployment
+    // 2) Cleaners from the active roster — ONLY those who worked at least one
+    //    day this month (showed up on Deployment). Zero-day cleaners are skipped,
+    //    so the sheet shows only staff actually active that specific month.
     allCleaners.forEach(name => {
       if (consumed.has(name.trim().toLowerCase())) return;
+      const daysFromDep = daysWorkedFromDeployment[name] || 0;
+      if (daysFromDep === 0) return; // skip inactive cleaners for this month
       consumed.add(name.trim().toLowerCase());
       const existing = findExisting(name);
       const profile = (cleanerProfiles || {})[name] || {};
       const joiningDate = existing?.joiningDate || profile.joiningDate || monthStart;
-      const daysFromDep = daysWorkedFromDeployment[name] || 0;
       const salary = Number(existing?.monthlySalary) > 0 ? Number(existing.monthlySalary)
                    : (Number(profile.salaryPerMonth) > 0 ? Number(profile.salaryPerMonth) : 1800);
       nextEntries.push({
@@ -5241,16 +5244,17 @@ function StaffSalariesView({ staffSalaries, saveStaffSalaries, allCleaners, clea
         daysWorked: daysFromDep,
         monthlySalary: salary,
         cashAdvance: existing?.cashAdvance || 0,
-        notes: existing?.notes || (daysFromDep > 0 ? `${daysFromDep} day${daysFromDep === 1 ? '' : 's'} from Deployment` : 'Not deployed this month'),
+        notes: existing?.notes || `${daysFromDep} day${daysFromDep === 1 ? '' : 's'} from Deployment`,
       });
     });
 
     // 3) Any extra cleaners that appeared on bookings but aren't in the roster
-    //    (e.g. one-off replacements, renamed staff)
+    //    (e.g. one-off replacements, renamed staff). Also only if they actually worked.
     Object.keys(daysWorkedFromDeployment).forEach(name => {
       if (consumed.has(name.trim().toLowerCase())) return;
+      const d = daysWorkedFromDeployment[name] || 0;
+      if (d === 0) return;
       const existing = findExisting(name);
-      const d = daysWorkedFromDeployment[name];
       nextEntries.push({
         id: existing?.id || 's_extra_' + name.toLowerCase().replace(/\s+/g, '_'),
         name,
