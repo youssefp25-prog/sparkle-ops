@@ -26,6 +26,16 @@ const PAYROLL_ROSTER = [
 ];
 const PICKUP_TYPES = ['HOME', 'OFFICE'];
 
+// ===== NON-CLEANER PERMANENT STAFF =====
+// These three people are permanent monthly-salary staff, not cleaners — so
+// they don't appear in Deployment. They're always included in Staff Salaries
+// with their fixed monthly salary and a "Full month" default.
+const NON_CLEANER_STAFF = [
+  { name: 'AYESHA',  role: 'Admin',      monthlySalary: 2000 },
+  { name: 'MALEK',   role: 'Supervisor', monthlySalary: 3500 },
+  { name: 'Shafeer', role: 'Driver',     monthlySalary: 2200 },
+];
+
 // ===== PASSWORD HASHING (SHA-256 via Web Crypto API) =====
 // Hashes a password to a 64-char hex string. Browsers support this natively.
 // Never store plain text — only store the hash in Supabase/localStorage.
@@ -1731,7 +1741,7 @@ export default function CleaningApp() {
         {view === 'driver' && <DriverView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} cleanerHomes={cleanerHomes} saveCleanerHomes={saveCleanerHomes} officeAddress={officeAddress} saveOfficeAddress={saveOfficeAddress} CLEANER_COLORS={CLEANER_COLORS} CLEANERS={allCleaners} updateBooking={updateBooking} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} isAdminMode={isAdminMode} />}
         {view === 'invoices' && <InvoicesView allBookings={allBookingsWithDate} clients={clients} companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} currentDate={date} currentBookings={bookings} savedDays={savedDays} isAdminMode={isAdminMode} />}
         {view === 'expenses' && <ExpensesView expenses={expenses} saveExpenses={saveExpenses} colors={colors} totalRevenue={totalRevenue} bookingsWithCalc={bookingsWithCalc} allBookings={allBookingsWithDate} payroll={payroll} savePayroll={savePayroll} PAYROLL_ROSTER={PAYROLL_ROSTER} cleanerProfiles={cleanerProfiles} isAdminMode={isAdminMode} />}
-        {view === 'salaries' && !isAdminMode && <StaffSalariesView staffSalaries={staffSalaries} saveStaffSalaries={saveStaffSalaries} allCleaners={allCleaners} cleanerProfiles={cleanerProfiles} companyInfo={companyInfo} colors={colors} />}
+        {view === 'salaries' && !isAdminMode && <StaffSalariesView staffSalaries={staffSalaries} saveStaffSalaries={saveStaffSalaries} allCleaners={allCleaners} cleanerProfiles={cleanerProfiles} companyInfo={companyInfo} allBookings={allBookingsWithDate} colors={colors} />}
         {view === 'settings' && !isAdminMode && <SettingsView companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} cloudStatus={cloudStatus} lastSync={lastSync} bookings={bookings} savedDays={savedDays} clients={clients} contracts={contracts} cleanerHomes={cleanerHomes} officeAddress={officeAddress} expenses={expenses} setCloudStatus={setCloudStatus} setLastSync={setLastSync} isAdminMode={isAdminMode} />}
       </div>
 
@@ -5123,7 +5133,7 @@ function DriverSetupModal({ cleanerHomes, saveCleanerHomes, officeAddress, saveO
 //          Net = Gross − Cash advance
 // Joining date is included in the days worked calculation (first day counts).
 // ============================================================================
-function StaffSalariesView({ staffSalaries, saveStaffSalaries, allCleaners, cleanerProfiles, companyInfo, colors }) {
+function StaffSalariesView({ staffSalaries, saveStaffSalaries, allCleaners, cleanerProfiles, companyInfo, allBookings, colors }) {
   const now = new Date();
   const [year, setYear] = React.useState(now.getFullYear());
   const [month, setMonth] = React.useState(now.getMonth());
@@ -5171,28 +5181,96 @@ function StaffSalariesView({ staffSalaries, saveStaffSalaries, allCleaners, clea
     updateMonth({ entries: [...entries, newEntry] });
   };
 
-  // ONE-CLICK: populate from the active cleaner roster
-  const generateFromRoster = () => {
-    if (allCleaners.length === 0) { alert('No cleaners in the roster yet.'); return; }
-    const existingNames = new Set(entries.map(e => (e.name || '').toLowerCase()));
-    const newEntries = [];
-    allCleaners.forEach(name => {
-      if (existingNames.has(name.toLowerCase())) return; // already there
-      const profile = (cleanerProfiles || {})[name] || {};
-      const joiningDate = profile.joiningDate || monthStart;
-      const salary = Number(profile.salaryPerMonth) > 0 ? Number(profile.salaryPerMonth) : 1800;
-      newEntries.push({
-        id: 's_' + Date.now() + '_' + name.replace(/\s+/g, '_').toLowerCase(),
-        name,
-        joiningDate,
-        daysWorked: computeDaysWorked(joiningDate),
-        monthlySalary: salary,
-        cashAdvance: 0,
-        notes: joiningDate <= monthStart ? 'Full month' : 'Joining date included',
+  // ============ DAYS WORKED PER CLEANER (FROM DEPLOYMENT) ============
+  // Count unique dates per cleaner where they had at least one booking this month.
+  const daysWorkedFromDeployment = React.useMemo(() => {
+    const perCleaner = {};
+    (allBookings || []).forEach(b => {
+      if (!b.date || !b.cleaner) return;
+      if (!b.date.startsWith(monthKey)) return;
+      const key = b.cleaner.trim();
+      if (!perCleaner[key]) perCleaner[key] = new Set();
+      perCleaner[key].add(b.date);
+    });
+    const out = {};
+    Object.entries(perCleaner).forEach(([name, dates]) => { out[name] = dates.size; });
+    return out;
+  }, [allBookings, monthKey]);
+
+  // Case-insensitive lookup helper
+  const findExisting = (name) => entries.find(e => (e.name || '').trim().toLowerCase() === name.trim().toLowerCase());
+
+  // ONE-CLICK: Rebuild the month's salary sheet using Deployment data for cleaners
+  // + fixed non-cleaner staff (Ayesha / Malek / Shafeer).
+  // Cash advance, notes, and custom monthly salary are PRESERVED from existing rows.
+  const extractFromDeployment = () => {
+    const nextEntries = [];
+    const consumed = new Set();
+
+    // 1) Fixed non-cleaner staff — always included with full month
+    NON_CLEANER_STAFF.forEach(s => {
+      const existing = findExisting(s.name);
+      consumed.add(s.name.trim().toLowerCase());
+      nextEntries.push({
+        id: existing?.id || 's_fixed_' + s.name.toLowerCase(),
+        name: s.name,
+        role: s.role,
+        joiningDate: existing?.joiningDate || monthStart,
+        daysWorked: existing?.daysWorked != null ? existing.daysWorked : daysInMonth,
+        monthlySalary: Number(existing?.monthlySalary) > 0 ? Number(existing.monthlySalary) : s.monthlySalary,
+        cashAdvance: existing?.cashAdvance || 0,
+        notes: existing?.notes || `${s.role} — Full month`,
       });
     });
-    if (newEntries.length === 0) { alert('All current cleaners already have a row.'); return; }
-    updateMonth({ entries: [...entries, ...newEntries] });
+
+    // 2) Cleaners from the active roster — days worked pulled from Deployment
+    allCleaners.forEach(name => {
+      if (consumed.has(name.trim().toLowerCase())) return;
+      consumed.add(name.trim().toLowerCase());
+      const existing = findExisting(name);
+      const profile = (cleanerProfiles || {})[name] || {};
+      const joiningDate = existing?.joiningDate || profile.joiningDate || monthStart;
+      const daysFromDep = daysWorkedFromDeployment[name] || 0;
+      const salary = Number(existing?.monthlySalary) > 0 ? Number(existing.monthlySalary)
+                   : (Number(profile.salaryPerMonth) > 0 ? Number(profile.salaryPerMonth) : 1800);
+      nextEntries.push({
+        id: existing?.id || 's_' + name.toLowerCase().replace(/\s+/g, '_'),
+        name,
+        role: 'Cleaner',
+        joiningDate,
+        daysWorked: daysFromDep,
+        monthlySalary: salary,
+        cashAdvance: existing?.cashAdvance || 0,
+        notes: existing?.notes || (daysFromDep > 0 ? `${daysFromDep} day${daysFromDep === 1 ? '' : 's'} from Deployment` : 'Not deployed this month'),
+      });
+    });
+
+    // 3) Any extra cleaners that appeared on bookings but aren't in the roster
+    //    (e.g. one-off replacements, renamed staff)
+    Object.keys(daysWorkedFromDeployment).forEach(name => {
+      if (consumed.has(name.trim().toLowerCase())) return;
+      const existing = findExisting(name);
+      const d = daysWorkedFromDeployment[name];
+      nextEntries.push({
+        id: existing?.id || 's_extra_' + name.toLowerCase().replace(/\s+/g, '_'),
+        name,
+        role: 'Cleaner',
+        joiningDate: existing?.joiningDate || monthStart,
+        daysWorked: d,
+        monthlySalary: Number(existing?.monthlySalary) > 0 ? Number(existing.monthlySalary) : 1800,
+        cashAdvance: existing?.cashAdvance || 0,
+        notes: existing?.notes || `${d} day${d === 1 ? '' : 's'} from Deployment (not in roster)`,
+      });
+    });
+
+    // 4) Keep any manually-added rows that aren't in any of the above
+    entries.forEach(e => {
+      if (!consumed.has((e.name || '').trim().toLowerCase())) {
+        nextEntries.push(e);
+      }
+    });
+
+    updateMonth({ entries: nextEntries });
   };
 
   // Totals
@@ -5275,7 +5353,9 @@ function StaffSalariesView({ staffSalaries, saveStaffSalaries, allCleaners, clea
           </div>
           <button className="btn" onClick={() => shift(1)} title="Next month" style={{ padding: '7px 12px', fontWeight: 700 }}>▶</button>
           <button className="btn" onClick={addEntry} style={{ marginLeft: '6px' }}><Plus size={14} /> Add staff</button>
-          <button className="btn" onClick={generateFromRoster} title="Add a row for every active cleaner not already in the list"><RefreshCw size={14} /> From roster</button>
+          <button className="btn btn-primary" onClick={extractFromDeployment} title={`Rebuild the sheet from this month's Deployment: days worked per cleaner, plus fixed staff (${NON_CLEANER_STAFF.map(s => s.name).join(', ')})`}>
+            <RefreshCw size={14} /> Extract from Deployment
+          </button>
           <button className="btn" onClick={exportAsJpeg} disabled={exporting} style={{ background: '#10B981', borderColor: '#10B981', color: 'white', fontWeight: 700 }}>{exporting ? '…' : '🖼️'} JPEG</button>
           <button className="btn btn-primary" onClick={printPage}><Printer size={14} /> Print</button>
         </div>
@@ -5337,6 +5417,11 @@ function StaffSalariesView({ staffSalaries, saveStaffSalaries, allCleaners, clea
                   <tr key={e.id} style={{ borderBottom: `1px solid ${colors.border}`, background: idx % 2 === 0 ? 'white' : '#FAFAF7' }}>
                     <td style={{ padding: '7px 8px' }}>
                       <input className="input" value={e.name} onChange={ev => updateEntry(e.id, { name: ev.target.value })} placeholder="Name" style={{ width: '100%', fontSize: '13px', fontWeight: 600 }} />
+                      {e.role && (
+                        <div style={{ marginTop: '3px', fontSize: '10px', fontWeight: 700, color: e.role === 'Cleaner' ? colors.accent : colors.rust, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                          {e.role}
+                        </div>
+                      )}
                       <div className="no-print" style={{ marginTop: '3px', fontSize: '10.5px', color: colors.ink + '88' }}>
                         Base: <input type="number" min="0" value={e.monthlySalary} onChange={ev => updateEntry(e.id, { monthlySalary: Number(ev.target.value) || 0 })} style={{ width: '58px', border: `1px solid ${colors.border}`, borderRadius: '4px', padding: '1px 4px', fontSize: '10.5px', fontFamily: 'inherit' }} /> AED/mo
                       </div>
