@@ -3649,6 +3649,49 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
   const displayCleaners = hasAnyBookings ? activeCleaners : CLEANERS;
   const maxJobs = Math.max(1, ...displayCleaners.map(c => (byCleaner[c] || []).length));
 
+  // Ref + export state for the JPEG export
+  const exportRef = React.useRef(null);
+  const [exporting, setExporting] = React.useState(false);
+
+  // Export the current deployment grid as a colored JPEG image.
+  // Uses html2canvas loaded from a CDN on first click (no npm dep needed).
+  const exportAsJpeg = async () => {
+    if (exporting) return;
+    setExporting(true);
+    try {
+      if (!window.html2canvas) {
+        await new Promise((resolve, reject) => {
+          const script = document.createElement('script');
+          script.src = 'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';
+          script.onload = resolve;
+          script.onerror = () => reject(new Error('Could not load html2canvas'));
+          document.head.appendChild(script);
+        });
+      }
+      const target = exportRef.current;
+      if (!target) throw new Error('Nothing to export');
+      const canvas = await window.html2canvas(target, {
+        backgroundColor: '#ffffff',
+        scale: 2,          // sharper image
+        useCORS: true,
+        logging: false,
+      });
+      const blob = await new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.95));
+      if (!blob) throw new Error('Could not build image');
+      const link = document.createElement('a');
+      link.href = URL.createObjectURL(blob);
+      link.download = `deployment-${date}.jpg`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(link.href), 1500);
+    } catch (e) {
+      alert('Could not export the image. ' + (e && e.message ? e.message : ''));
+      console.error(e);
+    }
+    setExporting(false);
+  };
+
   // ============ DAY NAVIGATION (swipe + buttons) ============
   // Shift the current date by N days and call loadDate with the ISO string.
   const shiftDate = (days) => {
@@ -3703,18 +3746,20 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
             {formatDate(date)}
           </div>
           <button className="btn" onClick={goNext} title="Next day" style={{ padding: '8px 12px', fontWeight: 700 }}>Next ▶</button>
-          <button className="btn btn-primary" onClick={printPage} style={{ marginLeft: '6px' }}><Printer size={14} /> Print</button>
+          <button className="btn" onClick={exportAsJpeg} disabled={exporting} title="Download the deployment grid as a colored JPEG image" style={{ marginLeft: '6px', background: '#10B981', borderColor: '#10B981', color: 'white', fontWeight: 700 }}>
+            {exporting ? '…' : '🖼️'} JPEG
+          </button>
+          <button className="btn btn-primary" onClick={printPage}><Printer size={14} /> Print</button>
         </div>
       </div>
-      <div style={{ background: 'white', padding: '24px', borderRadius: '8px', border: `1px solid ${colors.border}` }}>
-        <div style={{ background: colors.headerGreen, color: 'white', textAlign: 'center', padding: '14px', fontSize: '20px', fontWeight: 700, fontFamily: 'Fraunces, serif', border: `2px solid ${colors.ink}`, borderBottom: 'none' }}>Deployment — {formatDate(date)}</div>
+      {/* Wrapper captured by html2canvas for the JPEG export */}
+      <div ref={exportRef} style={{ background: 'white', padding: '20px', borderRadius: '8px', border: `1px solid ${colors.border}` }}>
+        <div style={{ background: colors.headerGreen, color: 'white', textAlign: 'center', padding: '12px', fontSize: '18px', fontWeight: 700, fontFamily: 'Fraunces, serif', border: `2px solid ${colors.ink}`, borderBottom: 'none' }}>Deployment — {formatDate(date)}</div>
 
-        {/* ===== TIME-PERIOD SUB-GRIDS =====
-            Deployment grid is split into 3 periods (Yousef Dec 2026):
-              Morning   07:00 – 12:00
-              Afternoon 12:00 – 15:00
-              Evening   15:00 – 22:00
-            Each period has its own small grid with the same cleaner columns. */}
+        {/* ===== COMPACT OPTION-1 LAYOUT =====
+            Single table. Left column = period label, rotated vertically.
+            Period rowspan = max number of jobs in that period for any cleaner.
+            Three periods: Morning 7–12, Afternoon 12–15, Evening 15–22. */}
         {(() => {
           const parseStartHour = (timing) => {
             if (!timing) return 999;
@@ -3723,97 +3768,107 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
             return parseInt(m[1]) + parseInt(m[2] || 0) / 60;
           };
           const PERIODS = [
-            { key: 'morning',   label: '🌅 Morning',   time: '7am – 12 noon', min: 0,  max: 12, headerBg: '#FEF3C7', borderColor: '#F59E0B', ink: '#78350F' },
-            { key: 'afternoon', label: '☀️ Afternoon', time: '12 noon – 3pm', min: 12, max: 15, headerBg: '#DBEAFE', borderColor: '#3B82F6', ink: '#1E3A8A' },
-            { key: 'evening',   label: '🌆 Evening',   time: '3pm – 10pm',    min: 15, max: 24, headerBg: '#E0E7FF', borderColor: '#6366F1', ink: '#3730A3' },
+            { key: 'morning',   label: 'Morning',   emoji: '🌅', time: '7–12',  min: 0,  max: 12, bgStart: '#FEF3C7', bgEnd: '#FDE68A', ink: '#78350F', border: '#F59E0B' },
+            { key: 'afternoon', label: 'Afternoon', emoji: '☀️', time: '12–15', min: 12, max: 15, bgStart: '#DBEAFE', bgEnd: '#BFDBFE', ink: '#1E3A8A', border: '#3B82F6' },
+            { key: 'evening',   label: 'Evening',   emoji: '🌆', time: '15–22', min: 15, max: 24, bgStart: '#E0E7FF', bgEnd: '#C7D2FE', ink: '#3730A3', border: '#6366F1' },
           ];
-          // Build a filtered byCleaner for one period
           const inPeriod = (job, p) => {
             const h = parseStartHour(job.timing);
             return h >= p.min && h < p.max;
           };
-          return PERIODS.map(period => {
-            const periodByCleaner = {};
-            displayCleaners.forEach(cleaner => {
-              periodByCleaner[cleaner] = (byCleaner[cleaner] || []).filter(j => inPeriod(j, period));
+          // Build per-period job grid: each period keeps a row per index (0, 1, 2, …)
+          // and a column per cleaner. A period's rowspan = max jobs across its cleaners.
+          const periodData = PERIODS.map(p => {
+            const byC = {};
+            displayCleaners.forEach(c => {
+              byC[c] = (byCleaner[c] || []).filter(j => inPeriod(j, p));
             });
-            const periodMaxJobs = Math.max(0, ...displayCleaners.map(c => periodByCleaner[c].length));
-            const periodHasJobs = periodMaxJobs > 0;
-            const totalJobs = displayCleaners.reduce((s, c) => s + periodByCleaner[c].length, 0);
-            return (
-              <div key={period.key} style={{
-                marginTop: '18px',
-                border: `2px solid ${period.borderColor}`,
-                borderRadius: '10px',
-                overflow: 'hidden'
-              }}>
-                <div style={{
-                  background: period.headerBg,
-                  padding: '10px 16px',
-                  display: 'flex',
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  borderBottom: `1px solid ${period.borderColor}`,
-                  flexWrap: 'wrap',
-                  gap: '8px'
-                }}>
-                  <div>
-                    <span className="display-font" style={{ fontSize: '15px', fontWeight: 700, color: period.ink }}>{period.label}</span>
-                    <span style={{ marginLeft: '10px', fontSize: '12px', color: period.ink, opacity: 0.8 }}>{period.time}</span>
-                  </div>
-                  <span style={{
-                    padding: '2px 10px',
-                    background: 'white',
-                    borderRadius: '10px',
-                    fontSize: '11px',
-                    fontWeight: 700,
-                    color: period.ink
-                  }}>
-                    {totalJobs} {totalJobs === 1 ? 'job' : 'jobs'}
-                  </span>
-                </div>
-                {periodHasJobs ? (
-                  <table className="grid-table" style={{ margin: 0 }}>
-                    <thead><tr>{displayCleaners.map(c => <th key={c} className="display-font">{c}</th>)}</tr></thead>
-                    <tbody>
-                      {Array.from({ length: periodMaxJobs }).map((_, rowIdx) => (
-                        <tr key={rowIdx}>
-                          {displayCleaners.map(cleaner => {
-                            const job = periodByCleaner[cleaner][rowIdx];
-                            if (!job) return <td key={cleaner} className="deployment-cell" style={{ background: '#fafafa' }}></td>;
-                            return (
-                              <td key={cleaner} className="deployment-cell" style={{ background: job.withMaterials ? colors.cellMaterials : 'white' }}>
-                                <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '3px' }}>{job.clientName}</div>
-                                <div style={{ fontSize: '11px', lineHeight: '1.4' }}>{job.location}</div>
-                                {job.withMaterials && <div style={{ fontSize: '10px', color: colors.accent, fontWeight: 700, marginTop: '3px' }}>w/ materials</div>}
-                                <div className="mono" style={{ fontSize: '12px', fontWeight: 600, marginTop: '4px' }}>{job.timing}</div>
-                                <div className="mono" style={{ fontSize: '12px', fontWeight: 700, color: colors.priceRed, marginTop: '3px' }}>({job.total.toFixed(0)} AED/{job.paymentType === 'CASH' ? 'C' : 'O'})</div>
-                              </td>
-                            );
-                          })}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                ) : (
-                  <div style={{ padding: '18px', textAlign: 'center', color: colors.ink + '66', fontSize: '12px', background: '#fafafa' }}>
-                    No {period.key} jobs on this day
-                  </div>
-                )}
-              </div>
-            );
+            const rows = Math.max(0, ...displayCleaners.map(c => byC[c].length));
+            const total = displayCleaners.reduce((s, c) => s + byC[c].length, 0);
+            return { ...p, byC, rows, total };
           });
+          return (
+            <table className="grid-table" style={{ margin: 0, tableLayout: 'auto' }}>
+              <thead>
+                <tr>
+                  <th className="display-font" style={{ width: '58px', background: colors.headerGreen, color: 'white', fontSize: '11px', padding: '6px' }}>Period</th>
+                  {displayCleaners.map(c => <th key={c} className="display-font" style={{ fontSize: '12px', padding: '7px 4px' }}>{c}</th>)}
+                </tr>
+              </thead>
+              <tbody>
+                {periodData.map(p => {
+                  // Empty period → single filler row so the period label still shows
+                  const effectiveRows = Math.max(1, p.rows);
+                  return Array.from({ length: effectiveRows }).map((_, rowIdx) => (
+                    <tr key={`${p.key}-${rowIdx}`}>
+                      {rowIdx === 0 && (
+                        <td
+                          rowSpan={effectiveRows}
+                          style={{
+                            background: `linear-gradient(180deg, ${p.bgStart} 0%, ${p.bgEnd} 100%)`,
+                            color: p.ink,
+                            borderLeft: `4px solid ${p.border}`,
+                            border: `1px solid ${p.border}`,
+                            textAlign: 'center',
+                            verticalAlign: 'middle',
+                            padding: '8px 4px',
+                            width: '58px',
+                            minWidth: '58px',
+                          }}
+                        >
+                          <div style={{
+                            writingMode: 'vertical-rl',
+                            transform: 'rotate(180deg)',
+                            display: 'inline-flex',
+                            flexDirection: 'column',
+                            alignItems: 'center',
+                            gap: '4px',
+                            fontWeight: 700,
+                            lineHeight: 1.1,
+                          }}>
+                            <span style={{ fontSize: '14px' }}>{p.emoji}</span>
+                            <span style={{ fontSize: '11px', letterSpacing: '0.06em', textTransform: 'uppercase' }}>{p.label}</span>
+                            <span style={{ fontSize: '9.5px', fontWeight: 600, opacity: 0.8 }}>{p.time}</span>
+                            <span style={{ fontSize: '9px', fontWeight: 700, padding: '1px 5px', background: 'white', borderRadius: '8px', color: p.ink }}>
+                              {p.total} {p.total === 1 ? 'job' : 'jobs'}
+                            </span>
+                          </div>
+                        </td>
+                      )}
+                      {p.rows === 0 ? (
+                        <td colSpan={displayCleaners.length} className="deployment-cell" style={{ background: '#fafafa', textAlign: 'center', fontSize: '11px', color: colors.ink + '66', padding: '10px' }}>
+                          No {p.key} jobs
+                        </td>
+                      ) : (
+                        displayCleaners.map(cleaner => {
+                          const job = p.byC[cleaner][rowIdx];
+                          if (!job) return <td key={cleaner} className="deployment-cell" style={{ background: '#fafafa', padding: '5px' }}></td>;
+                          return (
+                            <td key={cleaner} className="deployment-cell" style={{ background: job.withMaterials ? colors.cellMaterials : 'white', padding: '5px 6px' }}>
+                              <div style={{ fontWeight: 700, fontSize: '12px', marginBottom: '2px', lineHeight: 1.2 }}>{job.clientName}</div>
+                              <div style={{ fontSize: '10px', lineHeight: 1.25, color: '#444' }}>{job.location}</div>
+                              {job.withMaterials && <div style={{ fontSize: '9px', color: colors.accent, fontWeight: 700, marginTop: '2px' }}>w/ mat</div>}
+                              <div className="mono" style={{ fontSize: '11px', fontWeight: 600, marginTop: '3px' }}>{job.timing}</div>
+                              <div className="mono" style={{ fontSize: '11px', fontWeight: 700, color: colors.priceRed, marginTop: '2px' }}>({job.total.toFixed(0)} AED/{job.paymentType === 'CASH' ? 'C' : 'O'})</div>
+                            </td>
+                          );
+                        })
+                      )}
+                    </tr>
+                  ));
+                })}
+              </tbody>
+            </table>
+          );
         })()}
-        {/* Empty-state message: shown when there are no bookings for the day, so users
-            understand why the grid is empty rather than being confused by blank columns. */}
         {!hasAnyBookings && (
-          <div style={{ padding: '30px 20px', textAlign: 'center', color: colors.ink + '77', background: '#fafafa', borderTop: `1px solid ${colors.border}`, marginTop: '16px' }}>
-            <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '4px' }}>No bookings for {formatDate(date)}</div>
-            <div style={{ fontSize: '12px' }}>Add bookings in the <strong>Bookings</strong> tab, then they&apos;ll appear here grouped by cleaner.</div>
+          <div style={{ padding: '24px 20px', textAlign: 'center', color: colors.ink + '77', background: '#fafafa', borderTop: `1px solid ${colors.border}` }}>
+            <div style={{ fontSize: '13px', fontWeight: 600, marginBottom: '2px' }}>No bookings for {formatDate(date)}</div>
+            <div style={{ fontSize: '11px' }}>Add bookings in the <strong>Bookings</strong> tab.</div>
           </div>
         )}
-        <div style={{ marginTop: '16px', fontSize: '11px', color: colors.ink + '99', display: 'flex', gap: '20px' }}>
-          <span><span style={{ display: 'inline-block', width: '12px', height: '12px', background: colors.cellMaterials, marginRight: '4px', verticalAlign: 'middle', border: '1px solid #ccc' }}></span> With materials</span>
+        <div style={{ marginTop: '12px', fontSize: '10.5px', color: colors.ink + '99', display: 'flex', gap: '16px' }}>
+          <span><span style={{ display: 'inline-block', width: '10px', height: '10px', background: colors.cellMaterials, marginRight: '4px', verticalAlign: 'middle', border: '1px solid #ccc' }}></span> With materials</span>
           <span>O = Online · C = Cash</span>
         </div>
       </div>
