@@ -1659,6 +1659,7 @@ export default function CleaningApp() {
         </div>
         <div style={{ display: 'flex', marginTop: '16px', borderBottom: `1px solid ${colors.border}`, marginLeft: -32, marginRight: -32, paddingLeft: 32, paddingRight: 32, overflowX: 'auto' }}>
           <button className={`tab ${view === 'input' ? 'active' : ''}`} onClick={() => setView('input')}><Plus size={15} /> Bookings ({bookingsWithCalc.length})</button>
+          <button className={`tab ${view === 'plan' ? 'active' : ''}`} onClick={() => setView('plan')}><CalendarDays size={15} /> Plan</button>
           <button className={`tab ${view === 'deployment' ? 'active' : ''}`} onClick={() => setView('deployment')}><Grid3x3 size={15} /> Deployment</button>
           <button className={`tab ${view === 'report' ? 'active' : ''}`} onClick={() => setView('report')}><FileText size={15} /> Daily Report</button>
           <button className={`tab ${view === 'clients' ? 'active' : ''}`} onClick={() => setView('clients')}><BookUser size={15} /> Clients ({clients.length})</button>
@@ -1697,6 +1698,7 @@ export default function CleaningApp() {
           </div>
         )}
         {view === 'input' && <InputView bookings={bookings} bookingsWithCalc={bookingsWithCalc} updateBooking={updateBooking} addBooking={addBooking} removeBooking={removeBooking} clearDay={clearDay} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} activeCleaners={activeCleaners} allCleaners={allCleaners} clients={clients} saveClients={saveClients} setClientPickerFor={setClientPickerFor} setBookingPinFor={setBookingPinFor} contracts={contracts} generateFromContracts={generateFromContracts} exportEverythingExcel={exportEverythingExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
+        {view === 'plan' && <PlanView allBookings={allBookingsWithDate} bookings={bookings} setBookings={setBookings} date={date} formatDate={formatDate} colors={colors} clients={clients} allCleaners={allCleaners} />}
         {view === 'deployment' && <DeploymentView byCleaner={byCleaner} CLEANERS={allCleaners} date={date} formatDate={formatDate} colors={colors} printPage={printPage} isAdminMode={isAdminMode} loadDate={loadDate} />}
         {view === 'report' && <ReportView bookingsWithCalc={bookingsWithCalc} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} printPage={printPage} exportCSV={exportCSV} exportDailyReportExcel={exportDailyReportExcel} isAdminMode={isAdminMode} />}
         {view === 'clients' && <ClientsView clients={clients} saveClients={saveClients} colors={colors} allBookings={allBookingsWithDate} exportClientsExcel={exportClientsExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
@@ -3420,6 +3422,215 @@ function PaymentModal({ modal, onClose, onConfirm, currentCredit, colors }) {
   );
 }
 
+// ============================================================================
+// PLAN VIEW — suggests bookings for the selected date based on historical
+// bookings from the LAST 90 DAYS that fell on the same weekday.
+// Clients already in today's list are skipped. Each suggestion has an
+// "➕ Add" button that copies the client (typical timing, cleaner, location,
+// pin from the client record) into today's bookings.
+// ============================================================================
+function PlanView({ allBookings, bookings, setBookings, date, formatDate, colors, clients, allCleaners }) {
+  const [filter, setFilter] = React.useState('');
+
+  // Pick same weekday from the last 90 days (excluding the selected date itself)
+  const suggestions = React.useMemo(() => {
+    if (!date) return [];
+    const today = new Date(date + 'T00:00:00');
+    const dow = today.getDay();
+    const ninetyDaysAgo = new Date(today);
+    ninetyDaysAgo.setDate(ninetyDaysAgo.getDate() - 90);
+
+    // Historic bookings on the same weekday within the window (not the selected day)
+    const relevant = (allBookings || []).filter(b => {
+      if (!b || !b.date || !b.clientName) return false;
+      if (b.date === date) return false;
+      const d = new Date(b.date + 'T00:00:00');
+      return d.getDay() === dow && d >= ninetyDaysAgo && d < today;
+    });
+
+    // Group by client (case-insensitive)
+    const byClient = {};
+    relevant.forEach(b => {
+      const key = b.clientName.trim().toLowerCase();
+      if (!byClient[key]) {
+        byClient[key] = {
+          clientName: b.clientName,
+          clientId: b.clientId,
+          visits: [],
+          timings: {},
+          cleaners: {},
+          lastLocation: b.location,
+          lastPhone: b.phone,
+          lastPrice: b.pricePerHour,
+          lastMaterials: b.withMaterials,
+          lastDate: b.date,
+        };
+      }
+      const g = byClient[key];
+      g.visits.push(b);
+      if (b.timing) g.timings[b.timing] = (g.timings[b.timing] || 0) + 1;
+      if (b.cleaner) g.cleaners[b.cleaner] = (g.cleaners[b.cleaner] || 0) + 1;
+      // Keep the most recent location/phone/price (visit dates aren't sorted — track latest)
+      if (!g.lastDate || b.date > g.lastDate) {
+        g.lastDate = b.date;
+        g.lastLocation = b.location || g.lastLocation;
+        g.lastPhone = b.phone || g.lastPhone;
+        g.lastPrice = b.pricePerHour || g.lastPrice;
+        g.lastMaterials = b.withMaterials;
+        g.clientId = b.clientId || g.clientId;
+      }
+    });
+
+    // Remove clients that are already on today's bookings
+    const todayNames = new Set(
+      (bookings || []).filter(b => b.clientName).map(b => b.clientName.trim().toLowerCase())
+    );
+    const out = Object.values(byClient)
+      .filter(g => !todayNames.has(g.clientName.trim().toLowerCase()))
+      .map(g => {
+        const typicalTiming = Object.entries(g.timings).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+        const typicalCleaner = Object.entries(g.cleaners).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
+        return { ...g, typicalTiming, typicalCleaner, visitCount: g.visits.length };
+      })
+      .sort((a, b) => b.visitCount - a.visitCount);
+    return out;
+  }, [allBookings, bookings, date]);
+
+  const filtered = filter.trim()
+    ? suggestions.filter(s => s.clientName.toLowerCase().includes(filter.trim().toLowerCase()))
+    : suggestions;
+
+  // Find the saved client record for latest address/pin
+  const clientRecord = (name) => {
+    if (!name) return null;
+    const key = name.trim().toLowerCase();
+    return (clients || []).find(c => (c.name || '').trim().toLowerCase() === key);
+  };
+
+  const addSuggestion = (s) => {
+    const client = clientRecord(s.clientName);
+    const newBooking = {
+      id: Date.now() + Math.random(),
+      cleaner: s.typicalCleaner || 'Leah',
+      timing: s.typicalTiming || '',
+      clientId: client?.id || s.clientId || null,
+      clientName: s.clientName,
+      location: client?.address || s.lastLocation || '',
+      phone: client?.phone || s.lastPhone || '',
+      withMaterials: client?.defaultMaterials ?? s.lastMaterials ?? false,
+      pricePerHour: client?.defaultRate || s.lastPrice || 25,
+      paymentType: 'ONLINE',
+      paymentStatus: 'PENDING',
+      notes: '',
+      pickupType: 'OFFICE',
+      lat: client?.lat ?? null,
+      lng: client?.lng ?? null,
+    };
+    setBookings([...(bookings || []), newBooking]);
+  };
+
+  const addAll = () => {
+    if (!confirm(`Add all ${filtered.length} suggested bookings to ${formatDate(date)}?`)) return;
+    const newOnes = filtered.map(s => {
+      const client = clientRecord(s.clientName);
+      return {
+        id: Date.now() + Math.random() + Math.random(),
+        cleaner: s.typicalCleaner || 'Leah',
+        timing: s.typicalTiming || '',
+        clientId: client?.id || s.clientId || null,
+        clientName: s.clientName,
+        location: client?.address || s.lastLocation || '',
+        phone: client?.phone || s.lastPhone || '',
+        withMaterials: client?.defaultMaterials ?? s.lastMaterials ?? false,
+        pricePerHour: client?.defaultRate || s.lastPrice || 25,
+        paymentType: 'ONLINE', paymentStatus: 'PENDING', notes: '',
+        pickupType: 'OFFICE',
+        lat: client?.lat ?? null, lng: client?.lng ?? null,
+      };
+    });
+    setBookings([...(bookings || []), ...newOnes]);
+  };
+
+  const dowName = date ? new Date(date + 'T00:00:00').toLocaleDateString('en-US', { weekday: 'long' }) : '';
+
+  return (
+    <div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px', flexWrap: 'wrap', gap: '12px' }}>
+        <div>
+          <h2 className="display-font" style={{ margin: 0, fontSize: '24px', fontWeight: 700 }}>Plan — {formatDate(date)}</h2>
+          <p style={{ margin: '4px 0 0', color: colors.ink + '99', fontSize: '13px' }}>
+            Suggestions from the last 90 days · same weekday ({dowName}) · {suggestions.length} client{suggestions.length === 1 ? '' : 's'}
+          </p>
+        </div>
+        {filtered.length > 0 && (
+          <button className="btn btn-primary" onClick={addAll}>
+            ➕ Add all {filtered.length} to today
+          </button>
+        )}
+      </div>
+
+      <div style={{ background: '#F0FDF4', border: '1px solid #10B981', borderRadius: '10px', padding: '12px 16px', marginBottom: '16px', fontSize: '12.5px', color: '#065F46', lineHeight: 1.5 }}>
+        💡 Each card shows a client that appeared on a <strong>{dowName}</strong> in the last 90 days but isn't in today's bookings yet.
+        Tap <strong>Add</strong> to pre-fill their usual cleaner, time slot, and location.
+        Edit after adding if needed, then <strong>Save Day</strong>.
+      </div>
+
+      {suggestions.length > 0 && (
+        <div style={{ marginBottom: '14px' }}>
+          <input
+            className="input"
+            placeholder="🔎 Filter by client name..."
+            value={filter}
+            onChange={e => setFilter(e.target.value)}
+            style={{ maxWidth: '320px' }}
+          />
+        </div>
+      )}
+
+      {filtered.length === 0 && suggestions.length === 0 && (
+        <div style={{ background: 'white', borderRadius: '12px', border: `1px dashed ${colors.border}`, padding: '48px 20px', textAlign: 'center', color: colors.ink + '99' }}>
+          <CalendarDays size={48} style={{ opacity: 0.3, marginBottom: '10px' }} />
+          <h3 style={{ margin: '0 0 6px' }}>Nothing to suggest yet</h3>
+          <p style={{ fontSize: '13px', margin: 0 }}>No historical bookings on {dowName}s in the last 90 days.</p>
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))', gap: '12px' }}>
+        {filtered.map((s, idx) => {
+          const client = clientRecord(s.clientName);
+          const isPinned = (client?.lat != null && client?.lng != null);
+          return (
+            <div key={idx} style={{ background: 'white', border: `1px solid ${colors.border}`, borderRadius: '10px', padding: '14px' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', marginBottom: '8px' }}>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="display-font" style={{ fontSize: '16px', fontWeight: 700, color: colors.ink }}>{s.clientName}</div>
+                  <div style={{ fontSize: '11px', color: colors.ink + '99', marginTop: '2px' }}>
+                    <strong>{s.visitCount}</strong> visit{s.visitCount === 1 ? '' : 's'} · last on {s.lastDate}
+                  </div>
+                </div>
+                <button
+                  className="btn btn-primary btn-sm"
+                  onClick={() => addSuggestion(s)}
+                  style={{ padding: '6px 10px', fontSize: '12px', whiteSpace: 'nowrap' }}
+                >
+                  ➕ Add
+                </button>
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '4px', fontSize: '12px', color: colors.ink + 'BB' }}>
+                {s.typicalTiming && <div>⏰ Usual time: <strong style={{ color: colors.ink }}>{s.typicalTiming}</strong></div>}
+                {s.typicalCleaner && <div>🧍 Usual cleaner: <strong style={{ color: colors.ink }}>{s.typicalCleaner}</strong></div>}
+                {(client?.address || s.lastLocation) && <div style={{ display: 'flex', gap: '4px' }}>📍 <span>{client?.address || s.lastLocation}</span></div>}
+                {s.lastPhone && <div>📞 <span className="mono">{s.lastPhone}</span></div>}
+                {isPinned && <div style={{ color: '#059669', fontWeight: 600 }}>✓ GPS pin saved</div>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPage, loadDate }) {
   // Build the list of cleaners to render as columns:
   //   1) First, cleaners from the known roster who have bookings today (keeps familiar order)
@@ -3497,32 +3708,106 @@ function DeploymentView({ byCleaner, CLEANERS, date, formatDate, colors, printPa
       </div>
       <div style={{ background: 'white', padding: '24px', borderRadius: '8px', border: `1px solid ${colors.border}` }}>
         <div style={{ background: colors.headerGreen, color: 'white', textAlign: 'center', padding: '14px', fontSize: '20px', fontWeight: 700, fontFamily: 'Fraunces, serif', border: `2px solid ${colors.ink}`, borderBottom: 'none' }}>Deployment — {formatDate(date)}</div>
-        <table className="grid-table">
-          <thead><tr>{displayCleaners.map(c => <th key={c} className="display-font">{c}</th>)}</tr></thead>
-          <tbody>
-            {Array.from({ length: maxJobs }).map((_, rowIdx) => (
-              <tr key={rowIdx}>
-                {displayCleaners.map(cleaner => {
-                  const job = (byCleaner[cleaner] || [])[rowIdx];
-                  if (!job) return <td key={cleaner} className="deployment-cell" style={{ background: '#fafafa' }}></td>;
-                  return (
-                    <td key={cleaner} className="deployment-cell" style={{ background: job.withMaterials ? colors.cellMaterials : 'white' }}>
-                      <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '3px' }}>{job.clientName}</div>
-                      <div style={{ fontSize: '11px', lineHeight: '1.4' }}>{job.location}</div>
-                      {job.withMaterials && <div style={{ fontSize: '10px', color: colors.accent, fontWeight: 700, marginTop: '3px' }}>w/ materials</div>}
-                      <div className="mono" style={{ fontSize: '12px', fontWeight: 600, marginTop: '4px' }}>{job.timing}</div>
-                      <div className="mono" style={{ fontSize: '12px', fontWeight: 700, color: colors.priceRed, marginTop: '3px' }}>({job.total.toFixed(0)} AED/{job.paymentType === 'CASH' ? 'C' : 'O'})</div>
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+
+        {/* ===== TIME-PERIOD SUB-GRIDS =====
+            Deployment grid is split into 3 periods (Yousef Dec 2026):
+              Morning   07:00 – 12:00
+              Afternoon 12:00 – 15:00
+              Evening   15:00 – 22:00
+            Each period has its own small grid with the same cleaner columns. */}
+        {(() => {
+          const parseStartHour = (timing) => {
+            if (!timing) return 999;
+            const m = timing.replace(/\s/g, '').match(/(\d+)(?::(\d+))?/);
+            if (!m) return 999;
+            return parseInt(m[1]) + parseInt(m[2] || 0) / 60;
+          };
+          const PERIODS = [
+            { key: 'morning',   label: '🌅 Morning',   time: '7am – 12 noon', min: 0,  max: 12, headerBg: '#FEF3C7', borderColor: '#F59E0B', ink: '#78350F' },
+            { key: 'afternoon', label: '☀️ Afternoon', time: '12 noon – 3pm', min: 12, max: 15, headerBg: '#DBEAFE', borderColor: '#3B82F6', ink: '#1E3A8A' },
+            { key: 'evening',   label: '🌆 Evening',   time: '3pm – 10pm',    min: 15, max: 24, headerBg: '#E0E7FF', borderColor: '#6366F1', ink: '#3730A3' },
+          ];
+          // Build a filtered byCleaner for one period
+          const inPeriod = (job, p) => {
+            const h = parseStartHour(job.timing);
+            return h >= p.min && h < p.max;
+          };
+          return PERIODS.map(period => {
+            const periodByCleaner = {};
+            displayCleaners.forEach(cleaner => {
+              periodByCleaner[cleaner] = (byCleaner[cleaner] || []).filter(j => inPeriod(j, period));
+            });
+            const periodMaxJobs = Math.max(0, ...displayCleaners.map(c => periodByCleaner[c].length));
+            const periodHasJobs = periodMaxJobs > 0;
+            const totalJobs = displayCleaners.reduce((s, c) => s + periodByCleaner[c].length, 0);
+            return (
+              <div key={period.key} style={{
+                marginTop: '18px',
+                border: `2px solid ${period.borderColor}`,
+                borderRadius: '10px',
+                overflow: 'hidden'
+              }}>
+                <div style={{
+                  background: period.headerBg,
+                  padding: '10px 16px',
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  borderBottom: `1px solid ${period.borderColor}`,
+                  flexWrap: 'wrap',
+                  gap: '8px'
+                }}>
+                  <div>
+                    <span className="display-font" style={{ fontSize: '15px', fontWeight: 700, color: period.ink }}>{period.label}</span>
+                    <span style={{ marginLeft: '10px', fontSize: '12px', color: period.ink, opacity: 0.8 }}>{period.time}</span>
+                  </div>
+                  <span style={{
+                    padding: '2px 10px',
+                    background: 'white',
+                    borderRadius: '10px',
+                    fontSize: '11px',
+                    fontWeight: 700,
+                    color: period.ink
+                  }}>
+                    {totalJobs} {totalJobs === 1 ? 'job' : 'jobs'}
+                  </span>
+                </div>
+                {periodHasJobs ? (
+                  <table className="grid-table" style={{ margin: 0 }}>
+                    <thead><tr>{displayCleaners.map(c => <th key={c} className="display-font">{c}</th>)}</tr></thead>
+                    <tbody>
+                      {Array.from({ length: periodMaxJobs }).map((_, rowIdx) => (
+                        <tr key={rowIdx}>
+                          {displayCleaners.map(cleaner => {
+                            const job = periodByCleaner[cleaner][rowIdx];
+                            if (!job) return <td key={cleaner} className="deployment-cell" style={{ background: '#fafafa' }}></td>;
+                            return (
+                              <td key={cleaner} className="deployment-cell" style={{ background: job.withMaterials ? colors.cellMaterials : 'white' }}>
+                                <div style={{ fontWeight: 700, fontSize: '13px', marginBottom: '3px' }}>{job.clientName}</div>
+                                <div style={{ fontSize: '11px', lineHeight: '1.4' }}>{job.location}</div>
+                                {job.withMaterials && <div style={{ fontSize: '10px', color: colors.accent, fontWeight: 700, marginTop: '3px' }}>w/ materials</div>}
+                                <div className="mono" style={{ fontSize: '12px', fontWeight: 600, marginTop: '4px' }}>{job.timing}</div>
+                                <div className="mono" style={{ fontSize: '12px', fontWeight: 700, color: colors.priceRed, marginTop: '3px' }}>({job.total.toFixed(0)} AED/{job.paymentType === 'CASH' ? 'C' : 'O'})</div>
+                              </td>
+                            );
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                ) : (
+                  <div style={{ padding: '18px', textAlign: 'center', color: colors.ink + '66', fontSize: '12px', background: '#fafafa' }}>
+                    No {period.key} jobs on this day
+                  </div>
+                )}
+              </div>
+            );
+          });
+        })()}
         {/* Empty-state message: shown when there are no bookings for the day, so users
             understand why the grid is empty rather than being confused by blank columns. */}
         {!hasAnyBookings && (
-          <div style={{ padding: '30px 20px', textAlign: 'center', color: colors.ink + '77', background: '#fafafa', borderTop: `1px solid ${colors.border}` }}>
+          <div style={{ padding: '30px 20px', textAlign: 'center', color: colors.ink + '77', background: '#fafafa', borderTop: `1px solid ${colors.border}`, marginTop: '16px' }}>
             <div style={{ fontSize: '14px', fontWeight: 600, marginBottom: '4px' }}>No bookings for {formatDate(date)}</div>
             <div style={{ fontSize: '12px' }}>Add bookings in the <strong>Bookings</strong> tab, then they&apos;ll appear here grouped by cleaner.</div>
           </div>
