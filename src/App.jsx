@@ -25,6 +25,41 @@ const PAYROLL_ROSTER = [
   { name: 'Coline',  defaultSalary: 1800, role: 'Cleaner' },
 ];
 const PICKUP_TYPES = ['HOME', 'OFFICE'];
+
+// ===== PASSWORD HASHING (SHA-256 via Web Crypto API) =====
+// Hashes a password to a 64-char hex string. Browsers support this natively.
+// Never store plain text — only store the hash in Supabase/localStorage.
+async function sha256(text) {
+  const enc = new TextEncoder().encode(text);
+  const buf = await crypto.subtle.digest('SHA-256', enc);
+  return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+// ===== SESSION TOKEN HELPERS =====
+// Stay logged in for 30 days per device/browser. Clear when the user presses Logout.
+const SESSION_KEY = 'sparkle_session_v1';
+const SESSION_DAYS = 30;
+function readSession() {
+  try {
+    const raw = localStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const s = JSON.parse(raw);
+    if (!s.expiresAt || s.expiresAt < Date.now()) return null;
+    return s; // { mode: 'owner'|'admin', expiresAt }
+  } catch (e) { return null; }
+}
+function writeSession(mode, fingerprint) {
+  try {
+    localStorage.setItem(SESSION_KEY, JSON.stringify({
+      mode,
+      fingerprint,                      // = first 16 chars of the password hash
+      expiresAt: Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000
+    }));
+  } catch (e) {}
+}
+function clearSession() {
+  try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
+}
 const EXPENSE_CATEGORIES = ['Salaries', 'Transport', 'Materials', 'Marketing', 'Rent', 'Utilities', 'Maintenance/Repairs', 'PPE & Uniforms', 'Staff Meals/Allowances', 'Office Supplies', 'Government Fees', 'Bank Charges', 'Software/Subscriptions', 'Fuel', 'Vehicle Service', 'Miscellaneous'];
 const EXPENSE_PAYMENT_METHODS = ['Cash', 'Bank Transfer', 'Credit Card', 'Cheque', 'Online Gateway'];
 // Cleaner colors for map pins (distinct, easy to differentiate)
@@ -123,6 +158,8 @@ export default function CleaningApp() {
   // The driver has .../#/driver-x5n2
   // We parse the hash to decide what to render. Updates on hashchange (back/forward buttons).
   const [routeHash, setRouteHash] = useState(() => (typeof window !== 'undefined' ? window.location.hash : ''));
+  // Forces a re-render after sign in / sign out so the password gate re-evaluates.
+  const [, setAuthTick] = useState(0);
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const onHashChange = () => setRouteHash(window.location.hash);
@@ -1534,6 +1571,33 @@ export default function CleaningApp() {
     return <DriverSchedulePage slug={route.slug} savedDays={savedDays} bookings={bookings} date={date} companyInfo={companyInfo} cleanerHomes={cleanerHomes} officeAddress={officeAddress} />;
   }
 
+  // ============ PASSWORD GATE ============
+  // For the owner view (no hash, no ?admin) and the admin view (?admin):
+  //   If a password is set for that mode AND the current browser doesn't have a
+  //   valid session for it, show the login screen.
+  //   The session carries a fingerprint of the password hash — when the owner
+  //   changes the password, every device becomes invalid on next load.
+  const authMode = isAdminMode ? 'admin' : 'owner';
+  const requiredHash = isAdminMode ? companyInfo?.adminPasswordHash : companyInfo?.ownerPasswordHash;
+  const currentSession = readSession();
+  const sessionValid = !!(
+    requiredHash
+    && currentSession
+    && currentSession.mode === authMode
+    && currentSession.fingerprint === requiredHash.slice(0, 16)
+  );
+  if (requiredHash && !sessionValid) {
+    return (
+      <PasswordGate
+        mode={authMode}
+        requiredHash={requiredHash}
+        companyInfo={companyInfo}
+        colors={colors}
+        onSuccess={() => { setAuthTick(t => t + 1); }}
+      />
+    );
+  }
+
   return (
     <div style={{ minHeight: '100vh', background: colors.bg, fontFamily: '"Inter", -apple-system, sans-serif', color: colors.ink }}>
       <style>{`
@@ -1580,6 +1644,17 @@ export default function CleaningApp() {
             <CloudSyncBadge status={cloudStatus} lastSync={lastSync} colors={colors} />
             <input type="date" className="input" value={date} onChange={e => loadDate(e.target.value)} style={{ width: 'auto' }} />
             <button className="btn btn-primary" onClick={saveDay}><Save size={14} /> Save Day</button>
+            {/* Logout — only shown when a session is actually in use (= a password is configured) */}
+            {(isAdminMode ? companyInfo?.adminPasswordHash : companyInfo?.ownerPasswordHash) && (
+              <button
+                className="btn"
+                onClick={() => { clearSession(); setAuthTick(t => t + 1); }}
+                title="Sign out on this device"
+                style={{ padding: '8px 12px' }}
+              >
+                🚪 Sign out
+              </button>
+            )}
           </div>
         </div>
         <div style={{ display: 'flex', marginTop: '16px', borderBottom: `1px solid ${colors.border}`, marginLeft: -32, marginRight: -32, paddingLeft: 32, paddingRight: 32, overflowX: 'auto' }}>
@@ -3536,6 +3611,290 @@ function ReportView({ bookingsWithCalc, date, formatDate, colors, totalRevenue, 
 
 
 
+// ============================================================================
+// PASSWORD GATE — shown when the current mode (owner / admin) has a password set
+// and the current browser does not have a valid session for that mode.
+// The session is tied to the current password hash's fingerprint, so when the
+// owner changes the password in Settings, every other device (including the one
+// that left the browser open) is automatically kicked out on next load.
+// ============================================================================
+function PasswordGate({ mode, requiredHash, onSuccess, companyInfo, colors }) {
+  const [password, setPassword] = React.useState('');
+  const [error, setError] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+
+  const submit = async (e) => {
+    if (e) e.preventDefault();
+    if (!password.trim()) { setError('Enter the password'); return; }
+    setBusy(true); setError('');
+    const h = await sha256(password);
+    if (h === requiredHash) {
+      // Session fingerprint = first 16 chars of the hash. If the password changes
+      // on another device, the hash changes, the fingerprint changes, this session
+      // becomes invalid on next page load.
+      writeSession(mode, requiredHash.slice(0, 16));
+      setBusy(false);
+      onSuccess();
+    } else {
+      setError('Wrong password');
+      setBusy(false);
+      setPassword('');
+    }
+  };
+
+  const bg = colors?.bg || '#FAF7F2';
+  const ink = colors?.ink || '#1A1A1A';
+  const accent = colors?.accent || '#0F4C3A';
+  const border = colors?.border || '#E5E7EB';
+
+  return (
+    <div style={{
+      minHeight: '100vh',
+      background: bg,
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      padding: '20px',
+      fontFamily: '"Inter", -apple-system, sans-serif'
+    }}>
+      <form onSubmit={submit} style={{
+        background: 'white',
+        padding: '32px 28px',
+        borderRadius: '16px',
+        border: `1px solid ${border}`,
+        boxShadow: '0 8px 24px rgba(0,0,0,0.08)',
+        width: '100%',
+        maxWidth: '380px',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '16px'
+      }}>
+        <div style={{ textAlign: 'center' }}>
+          {companyInfo?.logoDataUrl && (
+            <img src={companyInfo.logoDataUrl} alt="logo" style={{ height: '60px', width: '60px', objectFit: 'contain', borderRadius: '10px', border: `1px solid ${border}`, padding: '6px', background: 'white', margin: '0 auto 12px' }} />
+          )}
+          <h1 style={{
+            fontSize: '22px',
+            fontWeight: 800,
+            fontFamily: 'Fraunces, Georgia, serif',
+            color: accent,
+            margin: 0
+          }}>{companyInfo?.name || 'AR Cleaning Services'}</h1>
+          <div style={{ marginTop: '6px', fontSize: '13px', color: ink + '99' }}>
+            {mode === 'admin' ? '🛡️ Admin sign in' : '🔐 Owner sign in'}
+          </div>
+        </div>
+
+        <div>
+          <label style={{ fontSize: '12px', fontWeight: 600, color: ink + '99', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+            Password
+          </label>
+          <input
+            type="password"
+            autoFocus
+            value={password}
+            onChange={e => { setPassword(e.target.value); setError(''); }}
+            placeholder="Enter password"
+            style={{
+              marginTop: '6px',
+              width: '100%',
+              padding: '12px 14px',
+              border: `1.5px solid ${error ? '#DC2626' : border}`,
+              borderRadius: '8px',
+              fontSize: '14px',
+              fontFamily: 'inherit',
+              outline: 'none'
+            }}
+          />
+          {error && (
+            <div style={{ marginTop: '6px', fontSize: '12px', color: '#DC2626', fontWeight: 600 }}>
+              ⚠️ {error}
+            </div>
+          )}
+        </div>
+
+        <button type="submit" disabled={busy} style={{
+          padding: '12px 16px',
+          background: accent,
+          color: 'white',
+          border: 'none',
+          borderRadius: '8px',
+          fontSize: '14px',
+          fontWeight: 700,
+          cursor: busy ? 'wait' : 'pointer',
+          opacity: busy ? 0.7 : 1
+        }}>
+          {busy ? 'Checking…' : 'Sign in'}
+        </button>
+
+        <div style={{ fontSize: '11px', color: ink + '77', textAlign: 'center', lineHeight: 1.5 }}>
+          Stays signed in for 30 days on this device.<br/>
+          Changing the password in Settings signs out every device.
+        </div>
+      </form>
+    </div>
+  );
+}
+
+// ============================================================================
+// PASSWORD SECTION — shown at the top of the Settings tab for the owner.
+// Lets the owner set/change the owner password and the admin password.
+// Changing either password writes the new hash to companyInfo (synced to the
+// cloud), which invalidates every existing session on every device.
+// ============================================================================
+function PasswordSection({ companyInfo, saveCompanyInfo, colors }) {
+  const [ownerPwd, setOwnerPwd] = React.useState('');
+  const [adminPwd, setAdminPwd] = React.useState('');
+  const [busy, setBusy] = React.useState(false);
+  const [msg, setMsg] = React.useState('');
+
+  const ownerSet = !!companyInfo?.ownerPasswordHash;
+  const adminSet = !!companyInfo?.adminPasswordHash;
+
+  const saveOwnerPwd = async () => {
+    if (!ownerPwd.trim() || ownerPwd.length < 4) {
+      alert('Owner password must be at least 4 characters.');
+      return;
+    }
+    if (!confirm('Set this as the new owner password?\n\nEvery device currently signed in as owner will be signed out automatically on next refresh.')) return;
+    setBusy(true);
+    const hash = await sha256(ownerPwd);
+    await saveCompanyInfo({ ...companyInfo, ownerPasswordHash: hash, passwordChangedAt: new Date().toISOString() });
+    // Update our own session with the new fingerprint so we don't get kicked out here
+    writeSession('owner', hash.slice(0, 16));
+    setOwnerPwd('');
+    setBusy(false);
+    setMsg('✓ Owner password saved. All other devices will be signed out on next refresh.');
+    setTimeout(() => setMsg(''), 5000);
+  };
+
+  const saveAdminPwd = async () => {
+    if (!adminPwd.trim() || adminPwd.length < 4) {
+      alert('Admin password must be at least 4 characters.');
+      return;
+    }
+    if (!confirm('Set this as the new admin password?\n\nEvery device currently signed in as admin will be signed out automatically on next refresh.')) return;
+    setBusy(true);
+    const hash = await sha256(adminPwd);
+    await saveCompanyInfo({ ...companyInfo, adminPasswordHash: hash, passwordChangedAt: new Date().toISOString() });
+    setAdminPwd('');
+    setBusy(false);
+    setMsg('✓ Admin password saved. All other devices will be signed out on next refresh.');
+    setTimeout(() => setMsg(''), 5000);
+  };
+
+  const removeAdminPwd = async () => {
+    if (!confirm('Remove the admin password?\n\nThis will let anyone open ?admin without a password — not recommended.')) return;
+    await saveCompanyInfo({ ...companyInfo, adminPasswordHash: null, passwordChangedAt: new Date().toISOString() });
+    setMsg('Admin password removed.');
+    setTimeout(() => setMsg(''), 5000);
+  };
+
+  return (
+    <div style={{
+      background: 'linear-gradient(135deg, #F0FDF4 0%, #DCFCE7 100%)',
+      border: '2px solid #10B981',
+      borderRadius: '12px',
+      padding: '20px',
+      marginBottom: '20px'
+    }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '8px', flexWrap: 'wrap' }}>
+        <span style={{ fontSize: '22px' }}>🔐</span>
+        <h3 className="display-font" style={{ margin: 0, fontSize: '18px', fontWeight: 700, color: '#065F46' }}>Access Security</h3>
+      </div>
+      <p style={{ margin: '0 0 14px', fontSize: '12.5px', color: '#065F46', lineHeight: 1.5 }}>
+        Set a password for the owner URL and a separate password for the admin URL (<code style={{ background: 'white', padding: '1px 5px', borderRadius: '4px', fontSize: '11px' }}>?admin</code>).
+        Changing a password here <strong>signs out every device</strong> that was using the old password on their next page refresh.
+      </p>
+
+      {!ownerSet && (
+        <div style={{ padding: '10px 14px', background: '#FEF3C7', border: '1px solid #F59E0B', borderRadius: '8px', marginBottom: '12px', fontSize: '12.5px', color: '#78350F', fontWeight: 600 }}>
+          ⚠️ No owner password set yet — anyone with this URL can access everything. Set one below.
+        </div>
+      )}
+
+      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: '14px' }}>
+        {/* Owner password */}
+        <div style={{ background: 'white', borderRadius: '10px', padding: '14px', border: `1px solid ${colors.border}` }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+            <strong style={{ fontSize: '13px' }}>🔐 Owner password</strong>
+            <span style={{
+              padding: '2px 10px',
+              background: ownerSet ? '#D1FAE5' : '#FEE2E2',
+              color: ownerSet ? '#065F46' : '#991B1B',
+              borderRadius: '10px',
+              fontSize: '10px',
+              fontWeight: 700,
+              letterSpacing: '0.04em'
+            }}>{ownerSet ? '✓ SET' : 'NOT SET'}</span>
+          </div>
+          <input
+            type="password"
+            className="input"
+            value={ownerPwd}
+            onChange={e => setOwnerPwd(e.target.value)}
+            placeholder={ownerSet ? 'Type a new password to change it' : 'Choose a password (min 4 chars)'}
+            style={{ marginBottom: '8px' }}
+          />
+          <button
+            className="btn btn-primary"
+            disabled={busy || !ownerPwd.trim()}
+            onClick={saveOwnerPwd}
+            style={{ width: '100%', opacity: (!ownerPwd.trim() || busy) ? 0.5 : 1 }}
+          >
+            {ownerSet ? '🔄 Change Owner Password' : '🔐 Set Owner Password'}
+          </button>
+        </div>
+
+        {/* Admin password */}
+        <div style={{ background: 'white', borderRadius: '10px', padding: '14px', border: `1px solid ${colors.border}` }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '10px' }}>
+            <strong style={{ fontSize: '13px' }}>🛡️ Admin password</strong>
+            <span style={{
+              padding: '2px 10px',
+              background: adminSet ? '#D1FAE5' : '#FEE2E2',
+              color: adminSet ? '#065F46' : '#991B1B',
+              borderRadius: '10px',
+              fontSize: '10px',
+              fontWeight: 700,
+              letterSpacing: '0.04em'
+            }}>{adminSet ? '✓ SET' : 'NOT SET'}</span>
+          </div>
+          <input
+            type="password"
+            className="input"
+            value={adminPwd}
+            onChange={e => setAdminPwd(e.target.value)}
+            placeholder={adminSet ? 'Type a new password to change it' : 'Choose a password (min 4 chars)'}
+            style={{ marginBottom: '8px' }}
+          />
+          <div style={{ display: 'flex', gap: '6px' }}>
+            <button
+              className="btn btn-primary"
+              disabled={busy || !adminPwd.trim()}
+              onClick={saveAdminPwd}
+              style={{ flex: 1, opacity: (!adminPwd.trim() || busy) ? 0.5 : 1 }}
+            >
+              {adminSet ? '🔄 Change' : '🔐 Set'}
+            </button>
+            {adminSet && (
+              <button className="btn btn-danger" onClick={removeAdminPwd} title="Remove admin password">
+                <X size={14} />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {msg && (
+        <div style={{ marginTop: '12px', padding: '10px 14px', background: 'white', border: '1px solid #10B981', borderRadius: '8px', fontSize: '12.5px', color: '#065F46', fontWeight: 600 }}>
+          {msg}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // Compact driver-link card shown at the top of the admin Driver tab.
 // Mirrors the driver section in StaffLinksView but inlined here for one-click sharing.
 // The driver bookmarks this URL on his phone and taps it each day for his schedule.
@@ -5333,6 +5692,9 @@ function SettingsView({ companyInfo, saveCompanyInfo, colors, cloudStatus, lastS
           💡 First-time setup: Click "Push all local data to cloud" to upload your existing bookings, clients, contracts, expenses, and settings. After that, every change syncs automatically.
         </p>
       </div>
+
+      {/* ===== PASSWORD MANAGEMENT ===== */}
+      <PasswordSection companyInfo={companyInfo} saveCompanyInfo={saveCompanyInfo} colors={colors} />
 
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(360px, 1fr))', gap: '16px' }}>
         <div style={{ background: 'white', borderRadius: '12px', border: `1px solid ${colors.border}`, padding: '20px' }}>
