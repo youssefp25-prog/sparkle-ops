@@ -1707,26 +1707,6 @@ export default function CleaningApp() {
       </div>
 
       <div style={{ padding: '32px', maxWidth: '1400px', margin: '0 auto' }}>
-        {/* ADMIN BANNER — shown on every tab when ?admin is in the URL.
-            Tells the admin her access scope and cannot be dismissed. */}
-        {isAdminMode && (
-          <div style={{
-            background: 'linear-gradient(135deg, #DBEAFE 0%, #BFDBFE 100%)',
-            border: '2px solid #3B82F6',
-            borderRadius: '10px',
-            padding: '10px 16px',
-            marginBottom: '20px',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '12px',
-            flexWrap: 'wrap',
-            fontSize: '13px'
-          }}>
-            <span style={{ fontSize: '20px' }}>🛡️</span>
-            <strong style={{ color: '#1E3A8A' }}>Admin mode</strong>
-            <span style={{ color: '#1E40AF' }}>· Full access to every tab · Data exports are disabled</span>
-          </div>
-        )}
         {view === 'input' && <InputView bookings={bookings} bookingsWithCalc={bookingsWithCalc} updateBooking={updateBooking} addBooking={addBooking} removeBooking={removeBooking} clearDay={clearDay} date={date} formatDate={formatDate} colors={colors} totalRevenue={totalRevenue} totalHours={totalHours} cashTotal={cashTotal} onlineTotal={onlineTotal} activeCleaners={activeCleaners} allCleaners={allCleaners} clients={clients} saveClients={saveClients} setClientPickerFor={setClientPickerFor} setBookingPinFor={setBookingPinFor} contracts={contracts} generateFromContracts={generateFromContracts} exportEverythingExcel={exportEverythingExcel} companyInfo={companyInfo} isAdminMode={isAdminMode} />}
         {view === 'plan' && <PlanView allBookings={allBookingsWithDate} bookings={bookings} setBookings={setBookings} date={date} formatDate={formatDate} colors={colors} clients={clients} allCleaners={allCleaners} />}
         {view === 'deployment' && <DeploymentView byCleaner={byCleaner} CLEANERS={allCleaners} date={date} formatDate={formatDate} colors={colors} printPage={printPage} isAdminMode={isAdminMode} loadDate={loadDate} />}
@@ -3626,7 +3606,13 @@ function PlanView({ allBookings, bookings, setBookings, date, formatDate, colors
         const typicalCleaner = Object.entries(g.cleaners).sort((a, b) => b[1] - a[1])[0]?.[0] || '';
         return { ...g, typicalTiming, typicalCleaner, visitCount: g.visits.length };
       })
-      .sort((a, b) => b.visitCount - a.visitCount);
+      // Primary sort: most bookings in the last 90 days first.
+      // Tie-breaker: most recent booking (so a regular who came last week ranks
+      // above a regular whose last visit was two months ago).
+      .sort((a, b) => {
+        if (b.visitCount !== a.visitCount) return b.visitCount - a.visitCount;
+        return (b.lastDate || '').localeCompare(a.lastDate || '');
+      });
     return out;
   }, [allBookings, bookings, date]);
 
@@ -3733,13 +3719,44 @@ function PlanView({ allBookings, bookings, setBookings, date, formatDate, colors
         {filtered.map((s, idx) => {
           const client = clientRecord(s.clientName);
           const isPinned = (client?.lat != null && client?.lng != null);
+          // Rank the top-3 most-frequent with a colored ribbon so the eye picks
+          // them out first. Gold / silver / bronze.
+          const rank = idx < 3 ? idx + 1 : null;
+          const rankConfig = rank === 1 ? { bg: '#FEF3C7', border: '#F59E0B', ink: '#78350F', label: '⭐ #1 MOST BOOKED' }
+                           : rank === 2 ? { bg: '#F1F5F9', border: '#94A3B8', ink: '#334155', label: '🥈 #2 FREQUENT' }
+                           : rank === 3 ? { bg: '#FED7AA', border: '#C2410C', ink: '#7C2D12', label: '🥉 #3 FREQUENT' }
+                           : null;
           return (
-            <div key={idx} style={{ background: 'white', border: `1px solid ${colors.border}`, borderRadius: '10px', padding: '14px' }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', marginBottom: '8px' }}>
+            <div key={idx} style={{
+              background: 'white',
+              border: rankConfig ? `2px solid ${rankConfig.border}` : `1px solid ${colors.border}`,
+              borderRadius: '10px',
+              padding: '14px',
+              boxShadow: rank === 1 ? '0 4px 12px rgba(245,158,11,0.18)' : 'none',
+              position: 'relative'
+            }}>
+              {rankConfig && (
+                <div style={{
+                  position: 'absolute',
+                  top: '-10px',
+                  left: '12px',
+                  padding: '2px 10px',
+                  background: rankConfig.bg,
+                  border: `1px solid ${rankConfig.border}`,
+                  color: rankConfig.ink,
+                  borderRadius: '10px',
+                  fontSize: '10px',
+                  fontWeight: 800,
+                  letterSpacing: '0.04em'
+                }}>
+                  {rankConfig.label}
+                </div>
+              )}
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: '8px', marginBottom: '8px', marginTop: rankConfig ? '6px' : 0 }}>
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div className="display-font" style={{ fontSize: '16px', fontWeight: 700, color: colors.ink }}>{s.clientName}</div>
                   <div style={{ fontSize: '11px', color: colors.ink + '99', marginTop: '2px' }}>
-                    <strong>{s.visitCount}</strong> visit{s.visitCount === 1 ? '' : 's'} · last on {s.lastDate}
+                    <strong style={{ color: rank === 1 ? '#78350F' : colors.ink }}>{s.visitCount}</strong> visit{s.visitCount === 1 ? '' : 's'} in last 90 days · last on {s.lastDate}
                   </div>
                 </div>
                 <button
